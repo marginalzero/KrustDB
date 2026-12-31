@@ -2176,6 +2176,34 @@ impl SymFirstPositions {
     }
 }
 
+// A compact dimension can be probed by direct addressing. Validate both
+// extrema before subtracting them and retain the first duplicate, matching
+// the hash path. Build only for joins large enough to amortize the scan.
+fn dense_hits<T: Copy + Ord + Into<i64> + Sync>(keys: &[T], probes: &[T]) -> Option<Vec<Option<usize>>> {
+    if probes.len() < 4096 || keys.len() > probes.len() / 2 { return None; }
+    let lo = keys.iter().copied().min()?.into();
+    let hi = keys.iter().copied().max()?.into();
+    if hi.abs_diff(lo) >= (keys.len() * 4).min(262_144) as u64 { return None; }
+    let domain = (hi - lo) as usize + 1;
+    if !crate::memory::fits_scratch(domain * size_of::<usize>()) { return None; }
+    let mut index = vec![usize::MAX; domain];
+    for (i, &value) in keys.iter().enumerate().rev() {
+        index[(value.into() - lo) as usize] = i;
+    }
+    let mut hits = vec![None; probes.len()];
+    let workers = pool::query_threads(0).min(probes.len() / 32_768).max(1);
+    pool::for_each_chunk_mut(&mut hits, workers, |start, out| {
+        for (slot, &probe) in out.iter_mut().zip(&probes[start..]) {
+            let id = probe.into().wrapping_sub(lo) as u64;
+            if id < domain as u64 {
+                let pos = index[id as usize];
+                if pos != usize::MAX { *slot = Some(pos); }
+            }
+        }
+    });
+    Some(hits)
+}
+
 /// Try a single exact key column. Prefer the column-owned index when admitted.
 /// A declined cache must not force a single probe to materialize every key.
 pub(super) fn exact_first_hits(keys: &Column, probes: &Column) -> Option<Vec<Option<usize>>> {
@@ -2185,6 +2213,14 @@ pub(super) fn exact_first_hits(keys: &Column, probes: &Column) -> Option<Vec<Opt
     if probes.is_empty() {
         return Some(Vec::new());
     }
+    let hits = match (keys, probes) {
+        (Column::Longs(k), Column::Longs(p)) => dense_hits(&k[..], &p[..]),
+        (Column::Ints(k), Column::Ints(p)) => dense_hits(&k[..], &p[..]),
+        (Column::Shorts(k), Column::Shorts(p)) => dense_hits(&k[..], &p[..]),
+        (Column::Bytes(k), Column::Bytes(p)) => dense_hits(&k[..], &p[..]),
+        _ => None,
+    };
+    if hits.is_some() { return hits; }
     // The persistent index has both a row cap and a per-entry workspace allowance.
     const MAX_CACHED_ROWS: usize = 1 << 20;
     let budget = crate::memory::index_budget();
@@ -3927,6 +3963,16 @@ fn string_groups_use_raw_bytes_and_retain_the_first_value() {
         panic!()
     };
     assert!(d.keys().identical(&distinct(&mixed).unwrap()));
+}
+
+#[test]
+fn dense_first_hits_preserve_missing_values_and_first_duplicates() {
+    let probes: Vec<_> = [i64::MIN, i64::MAX, -4, -3, -2, -1, 0, 1, 2, 3].into_iter().cycle().take(150_011).collect();
+    for keys in [vec![-3, -2, 0, -2, 2], vec![i64::MIN, i64::MIN + 2], vec![i64::MAX]] {
+        let hits = dense_hits(&keys, &probes).unwrap();
+        assert!(hits.iter().zip(&probes).all(|(&hit, p)| hit == keys.iter().position(|k| k == p)));
+    }
+    assert!(dense_hits(&[i64::MIN, i64::MAX], &probes).is_none());
 }
 
 #[test]

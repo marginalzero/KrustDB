@@ -465,6 +465,19 @@ pub(crate) fn for_each_task<F: Fn(usize) + Sync>(tasks: usize, f: F) {
     });
 }
 
+/// Fill disjoint sections of one output slice. Each task acquires its
+/// section once, even if a nested call uses fewer workers than requested.
+pub(crate) fn for_each_chunk_mut<T: Send>(out: &mut [T], workers: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
+    if out.is_empty() { return; }
+    if workers <= 1 {
+        fill(0, out);
+        return;
+    }
+    let step = out.len().div_ceil(workers);
+    let pieces: Vec<_> = out.chunks_mut(step).map(Mutex::new).collect();
+    for_each_task(pieces.len(), |i| fill(i * step, &mut pieces[i].lock().unwrap()));
+}
+
 /// Execute `tasks` work items `0..tasks` in parallel and collect their results in
 /// deterministic order using lock-free 128-byte-aligned slots (zero mutexes, zero
 /// false sharing, panic-safe drop on unwind).
@@ -568,6 +581,21 @@ mod tests {
         });
         let total: i64 = parts.into_iter().sum();
         assert_eq!(total, data.iter().copied().sum::<i64>());
+    }
+
+    #[test]
+    fn mutable_chunks_cover_uneven_and_nested_ranges_once() {
+        for len in [0, 1, 5, 1027] {
+            let mut data = vec![0; len];
+            for_each_chunk_mut(&mut data, 4, |outer, part| {
+                for_each_chunk_mut(part, 3, |inner, chunk| {
+                    for (i, value) in chunk.iter_mut().enumerate() {
+                        *value += outer + inner + i + 1;
+                    }
+                });
+            });
+            assert_eq!(data, (1..=len).collect::<Vec<_>>());
+        }
     }
 
     #[test]
