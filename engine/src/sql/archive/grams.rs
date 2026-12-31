@@ -240,7 +240,7 @@ fn matching(page: &Page, (bits, sparse): (&[u64], &[usize]), finder: &Finder<'_>
     let result = (|| -> io::Result<()> {
         let len = fs.file_len(fd)?;
         let mut stats = ReadStats::default();
-        let contents = LogicalContents::open(&mut fs, fd, len, None, &mut stats)?;
+        let contents = LogicalContents::open_archive(&mut fs, fd, len, &mut stats)?;
         if contents.len != HEADER as u64 + *dict.offsets.last().unwrap() as u64 { return Err(invalid()); }
         let starts = &dict.offsets[..dict.len()];
         let mut buf = Vec::new();
@@ -256,7 +256,16 @@ fn matching(page: &Page, (bits, sparse): (&[u64], &[usize]), finder: &Finder<'_>
                 let lo = starts.partition_point(|&n| (n as usize) + HEADER < start);
                 let hi = starts.partition_point(|&n| (n as usize) + HEADER < start + UNIT);
                 if lo == hi { continue; }
-                ranges.push((lo, hi));
+                // Adjacent probes otherwise copy and search each span
+                // separately, often hitting the same compression frame.
+                // Keep each joined buffer bounded even on dense matches.
+                if let Some((first, last)) = ranges.last_mut()
+                    && *last == lo && dict.offsets[hi] - dict.offsets[*first] <= 256 << 10
+                {
+                    *last = hi;
+                } else {
+                    ranges.push((lo, hi));
+                }
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]

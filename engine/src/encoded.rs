@@ -792,8 +792,26 @@ fn visit_open(
     Ok(stats)
 }
 
-pub(crate) struct LogicalContents { pub len:u64, directory:Option<Directory> }
+pub(crate) struct LogicalContents {
+    pub len: u64,
+    directory: Option<Directory>,
+    archive_version: Option<u64>,
+}
 impl LogicalContents {
+    /// A single read-only archive probe visits many disjoint spans of
+    /// one immutable file. Stat that handle once for the whole probe.
+    /// Ordinary file visits continue to check the version every time.
+    #[cfg(feature = "sql")]
+    pub(crate) fn open_archive(fs: &mut dyn FileSystem, fd: Fd, len: u64, stats: &mut ReadStats) -> io::Result<Self> {
+        let mut view = Self::open(fs, fd, len, None, stats)?;
+        if view.directory.is_some() { view.archive_version = Some(fs.version(fd)?); }
+        Ok(view)
+    }
+
+    fn version(&self, fs: &mut dyn FileSystem, fd: Fd) -> io::Result<u64> {
+        self.archive_version.map_or_else(|| fs.version(fd), Ok)
+    }
+
     /// Read one immutable archive cache unit. When the physical and
     /// logical blocks coincide, decode directly into the cache payload.
     /// Other block sizes use the normal range visitor.
@@ -838,7 +856,7 @@ impl LogicalContents {
         path: &Path, spans: impl Iterator<Item = std::ops::Range<usize>>) -> io::Result<()> {
         let Some(dir) = &self.directory else { return Ok(()); };
         let size = dir.options.block_size();
-        let version = fs.version(fd)?;
+        let version = self.version(fs, fd)?;
         let mut key = BlockKey { path: path.to_owned(), version, block: 0 };
         let mut next = 0;
         let mut consecutive_hits = 0;
@@ -866,13 +884,15 @@ impl LogicalContents {
 
     pub(crate) fn open(fs:&mut dyn FileSystem,fd:Fd,len:u64,master:Option<&Key>,stats:&mut ReadStats)->io::Result<Self> {
         let magic=read_exact_at(fs,fd,0,len.min(8) as usize)?;
-        if !is_encoded(&magic) {return Ok(Self{len,directory:None});}
+        if !is_encoded(&magic) {
+            return Ok(Self { len, directory: None, archive_version: None });
+        }
         stats.physical+=magic.len() as u64;
         let directory=Directory::read(len,&mut |at,n|{
             stats.physical+=n as u64;
             read_exact_at(fs,fd,at,n)
         },master)?;
-        Ok(Self{len:directory.logical,directory:Some(directory)})
+        Ok(Self { len: directory.logical, directory: Some(directory), archive_version: None })
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn visit(&self,cache:&BlockCache,fs:&mut dyn FileSystem,fd:Fd,path:&Path,offset:u64,length:Option<u64>,emit:&mut impl FnMut(&[u8])->io::Result<()>,stats:&mut ReadStats)->io::Result<()> {
@@ -897,7 +917,7 @@ impl LogicalContents {
     if start == end {
         return Ok(());
     }
-    let version = fs.version(fd)?;
+    let version = self.version(fs, fd)?;
     let size = directory.options.block_size() as u64;
     for index in (start / size) as usize..=((end - 1) / size) as usize {
         stats.blocks += 1;
