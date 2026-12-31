@@ -578,6 +578,36 @@ fn dictionary_top_k_handles_unused_codes_and_duplicate_spellings() {
 }
 
 #[test]
+fn adjacent_host_keys_keep_exact_extrema_across_disjoint_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 sites\n9 9\naddress text\n").unwrap();
+    for p in 0..2 {
+        let folder = root.join(p.to_string());
+        fs::create_dir(&folder).unwrap();
+        let words = [
+            "".to_owned(), format!("http://a/{p}"), "http://a/b".to_owned(), "http://b/x".to_owned(),
+            "http://www.a/c".to_owned(), "https://a/end".to_owned(), format!("https://a/z{p}"),
+        ];
+        let mut ends = vec![0];
+        for s in &words { ends.push(ends.last().unwrap() + s.len() as i32); }
+        vector(&folder, "0", Column::Bytes(vec![6, 2, 1, 3, 0, 5, 4, 4, 2].into()));
+        vector(&folder, "0.off", Column::Ints(ends.into()));
+        vector(&folder, "0.str", Column::Bytes(words.concat().into_bytes().into()));
+    }
+    let query = "SELECT url_host(address) AS site, COUNT(*), MIN(address), MAX(address) FROM sites WHERE address <> '' GROUP BY site ORDER BY site";
+    let expected = vec![
+        vec![text("a"), N(14), text("http://a/0"), text("https://a/z1")],
+        vec![text("b"), N(2), text("http://b/x"), text("http://b/x")],
+    ];
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        let mut db = Archive::open(root, 4096).unwrap();
+        assert_eq!(db.query(query).unwrap().rows, expected);
+    }
+}
+
+#[test]
 fn host_groups_filter_empty_spellings_and_preserve_unmatched_paths() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

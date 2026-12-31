@@ -182,8 +182,11 @@ fn merge<'a>(parts: Vec<Groups<'a>>, plan: &Plan, min: bool, max: bool) -> Vec<S
     groups.into_values().collect()
 }
 
-pub(super) fn grouped<'a>(key: &Scalar, plan: &Plan, batches: &'a [Batch], jobs: &[Work]) -> Option<Vec<Winner<'a>>> {
+pub(super) fn grouped<'a>(
+    store: &Archive, key: &Scalar, plan: &Plan, batches: &'a [Batch], jobs: &[Work],
+) -> Option<Vec<Winner<'a>>> {
     let (Scalar::Host(col) | Scalar::Text(col)) = key else { return None };
+    let sorted = store.index.as_ref().is_some_and(|index| index.columns[*col] & super::super::index::SORTED_TEXT != 0);
     let mut min = false;
     let mut max = false;
     for field in &plan.fields {
@@ -234,8 +237,15 @@ pub(super) fn grouped<'a>(key: &Scalar, plan: &Plan, batches: &'a [Batch], jobs:
             // Each string has i32 offsets, and the archive has < 2^32 rows.
             let g = Summary { first, count, bytes: v.len() as u64 * u64::from(count), min: v, max: v };
             if let Some((pk, pg)) = &mut pending {
-                if *pk == k {
-                    pg.combine(g, min, max);
+                if std::ptr::eq(*pk, k) || *pk == k {
+                    // Within a sorted run the first and last live IDs are
+                    // exact extrema. Separate runs still merge by bytes.
+                    if sorted {
+                        pg.combine(g, false, false);
+                        pg.max = v;
+                    } else {
+                        pg.combine(g, min, max);
+                    }
                     continue;
                 }
                 let (old_k, old_g) = pending.replace((k, g)).unwrap();

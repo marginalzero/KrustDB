@@ -1343,7 +1343,7 @@ fn grouped(store: &mut Archive, plan: &Plan, batches: &mut [Batch], prep: Prepar
     } else if let [key] = keys.as_slice()
         && matches!(key, Scalar::Host(_) | Scalar::Text(_))
         && { ensure_measures(store, plan, batches, &jobs, &live, &mut deferred, &sizes)?; true }
-        && let Some(rows) = dictionary::grouped(key, plan, batches, &jobs)
+        && let Some(rows) = dictionary::grouped(store, key, plan, batches, &jobs)
     {
         vec![rows]
     } else {
@@ -1498,7 +1498,7 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
         for (part, batch) in batches.iter().enumerate() {
             split_jobs(&mut jobs, part, batch.len, None, batches.len(), workers);
         }
-        if let Some(rows) = dictionary::grouped(key, plan, &batches, &jobs) {
+        if let Some(rows) = dictionary::grouped(store, key, plan, &batches, &jobs) {
             let rows = output_groups(store, plan, vec![rows], plan.skip)?;
             return Ok(SqlResult { fields: plan.metadata.clone(), rows });
         }
