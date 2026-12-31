@@ -259,7 +259,7 @@ fn matching(page: &Page, (bits, sparse): (&[u64], &[usize]), finder: &Finder<'_>
                 ranges.push((lo, hi));
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         contents.prefetch(cache, &mut fs, fd, path, ranges.iter().map(|&(lo, hi)| {
             HEADER + dict.offsets[lo] as usize..HEADER + dict.offsets[hi] as usize
         }))?;

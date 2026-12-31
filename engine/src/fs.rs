@@ -906,7 +906,7 @@ pub(crate) fn replace_using<'a>(fs: &mut dyn FileSystem, path: &'a Path, mode: O
 #[derive(Default)]
 pub struct RealFs {
     open: HashMap<u64, File>,
-    #[cfg(all(feature = "sql", target_os = "linux"))]
+    #[cfg(all(feature = "sql", any(target_os = "linux", target_os = "macos")))]
     scan: bool,
     #[cfg(any(unix, windows))]
     dirs: HashMap<u64, File>,
@@ -924,7 +924,7 @@ impl RealFs {
     #[cfg(feature = "sql")]
     pub(crate) fn scan() -> Self {
         Self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             scan: true,
             ..Self::default()
         }
@@ -935,14 +935,30 @@ impl RealFs {
     }
 
     // A hint for sparse reads on a descriptor already opened by this scan.
-    #[cfg(all(feature = "sql", target_os = "linux"))]
+    #[cfg(all(feature = "sql", any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn advise_read(&mut self, fd: Fd, offset: u64, len: usize) {
+        if let Ok(file) = self.file(fd) { Self::read_ahead(file, offset, len); }
+    }
+
+    // Read-ahead is advisory. The real read and all its integrity checks
+    // still run, even on filesystems that do not support this hint.
+    #[cfg(all(feature = "sql", any(target_os = "linux", target_os = "macos")))]
+    fn read_ahead(file: &File, offset: u64, len: usize) {
         use std::os::fd::AsRawFd;
-        if let Ok(file) = self.file(fd) {
+        if len == 0 { return; }
+        #[cfg(target_os = "linux")]
+        {
             // SAFETY: the descriptor remains open. No pointers are passed.
             unsafe {
                 libc::posix_fadvise(file.as_raw_fd(), offset as _, len as _, libc::POSIX_FADV_WILLNEED);
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let (Ok(ra_offset), Ok(ra_count)) = (i64::try_from(offset), i32::try_from(len)) {
+            let advice = libc::radvisory { ra_offset, ra_count };
+            // SAFETY: F_RDADVISE copies the range while both it and
+            // the descriptor are live.
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const advice); }
         }
     }
 
@@ -1652,10 +1668,9 @@ impl FileSystem for RealFs {
         if len > isize::MAX as usize {
             return Err(io::Error::other("mapped file exceeds slice limit"));
         }
-        #[cfg(all(feature = "sql", target_os = "linux"))]
+        #[cfg(all(feature = "sql", any(target_os = "linux", target_os = "macos")))]
         if self.scan && len >= 64 << 10 {
-            // SAFETY: file remains open throughout the advisory call.
-            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED); }
+            Self::read_ahead(&file, 0, len);
         }
         /*
          * SAFETY: a private read-only mapping of an open descriptor; the

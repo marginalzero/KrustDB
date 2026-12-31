@@ -772,7 +772,7 @@ impl LogicalContents {
 
     /// Queue the physical input for a sparse, ordered set of logical ranges.
     /// The regular read path still checks and decodes every requested block.
-    #[cfg(all(feature = "sql", target_os = "linux"))]
+    #[cfg(all(feature = "sql", any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn prefetch(&self, cache: &BlockCache, fs: &mut crate::fs::RealFs, fd: Fd,
         path: &Path, spans: impl Iterator<Item = std::ops::Range<usize>>) -> io::Result<()> {
         let Some(dir) = &self.directory else { return Ok(()); };
@@ -780,6 +780,7 @@ impl LogicalContents {
         let version = fs.version(fd)?;
         let mut key = BlockKey { path: path.to_owned(), version, block: 0 };
         let mut next = 0;
+        let mut consecutive_hits = 0;
         for span in spans {
             if span.is_empty() { continue; }
             let start = (span.start / size).max(next);
@@ -787,7 +788,14 @@ impl LogicalContents {
             if start >= end { continue; }
             for (offset, block) in dir.blocks[start..end].iter().enumerate() {
                 key.block = start + offset;
-                if lock(cache.shard(&key)).ready.contains_key(&key) { continue; }
+                if lock(cache.shard(&key)).ready.contains_key(&key) {
+                    // Avoid a second walk over a hot working set. Skipping
+                    // an advisory read never skips the real read below.
+                    consecutive_hits += 1;
+                    if consecutive_hits == 4 { return Ok(()); }
+                    continue;
+                }
+                consecutive_hits = 0;
                 fs.advise_read(fd, block.offset, block.len as usize);
             }
             next = end;

@@ -331,6 +331,12 @@ pub(super) fn read_selected_frames(path: &Path, tag: &[u8; 4], col: usize, n: us
             offsets.push(pos);
         }
         if pos != total_len { return Err(invalid()); }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if wanted.len() > 1 {
+            for &i in wanted {
+                fs.advise_read(fd, offsets[i], (offsets[i + 1] - offsets[i]) as usize);
+            }
+        }
         let mut out = Vec::with_capacity(wanted.len());
         for &i in wanted {
             let start = offsets[i];
