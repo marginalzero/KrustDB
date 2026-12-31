@@ -6,6 +6,7 @@ mod grams;
 mod index;
 mod plan;
 mod simd;
+mod stats;
 
 use crate::{Column, Items, Value, encoded::BlockCache, pool, storage};
 use super::SqlResult;
@@ -22,6 +23,7 @@ pub struct Archive {
     validated_text: Vec<bool>,
     rows: Vec<usize>,
     index: Option<index::Index>,
+    statistics: Option<Vec<stats::Statistics>>,
     blocks: BlockCache,
     block_budget: usize,
     pages: HashMap<(usize, usize), (Arc<Page>, u64)>,
@@ -279,11 +281,17 @@ impl Archive {
             return Err("expected 1 to 4096 columns".into());
         }
         let index = index::Index::open(root, &manifest, columns.len(), rows.len())?;
+        let statistics = stats::open(root, manifest.as_bytes(), &columns, &rows)?;
+        if let (Some(index), Some(stats)) = (&index, &statistics)
+            && stats.iter().zip(&index.ranges).any(|(s, r)| !s.ranges.is_empty() && s.ranges != *r)
+        {
+            return Err("inconsistent numeric ranges in index and statistics".into());
+        }
         let block_budget = if index.is_some() { (cache_bytes / 5).min(256 << 20) } else { 0 };
         Ok(Self {
             validated_text: vec![false; columns.len()],
             root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
-            ranges: HashMap::new(),
+            ranges: HashMap::new(), statistics,
             blocks: BlockCache::new(block_budget), block_budget,
             capacity: cache_bytes - block_budget, cache_limit: cache_bytes, constrained, memory_target, used: 0, tick: 0,
         })
@@ -345,7 +353,8 @@ impl Archive {
         self.reserve(0);
     }
 
-    /// Drop decoded inputs. Query results and partial aggregates are never retained.
+    /// Drop decoded inputs. The immutable manifest, statistics and index
+    /// directory remain open. Query results are never cached.
     pub fn clear(&mut self) {
         self.pages.clear();
         self.codes.clear();
@@ -386,7 +395,8 @@ impl Archive {
     // Only admit complete, physical-order zone maps. Later ordered probes
     // may touch a subset or visit partitions in a different order.
     fn remember_ranges(&mut self, col: usize, parts: &[usize], bounds: impl ExactSizeIterator<Item = (i64, i64)>) {
-        if self.index.is_some() || parts.len() < 2 || parts.len() != self.rows.len()
+        if self.index.is_some() || (self.statistics.is_some() && !self.columns[col].1)
+            || parts.len() < 2 || parts.len() != self.rows.len()
             || self.ranges.contains_key(&col) || !parts.iter().copied().eq(0..parts.len())
             || !self.reserve(parts.len() * size_of::<(i64, i64)>())
         {
@@ -399,6 +409,7 @@ impl Archive {
 
     fn column_ranges(&mut self, col: usize) -> Option<&[(i64, i64)]> {
         if let Some(index) = &self.index { return Some(&index.ranges[col]); }
+        if let Some(stats) = &self.statistics && !self.columns[col].1 { return Some(&stats[col].ranges); }
         let entry = self.ranges.get_mut(&col)?;
         entry.age = self.tick;
         Some(&entry.bounds)

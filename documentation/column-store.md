@@ -55,6 +55,10 @@ The importer accepts non-null integers fitting a signed 64-bit value and UTF-8 t
 
 A `columns` manifest records the format, table name, partition row counts and field names and types. Each numbered partition stores a q vector per column. Numeric values use unsigned bytes or signed 16-, 32- or 64-bit integers. Dictionary-encoded strings use an ID vector, `.off` offsets and `.str` bytes. All integer bit patterns represent values, even where a standalone q reader might interpret a sentinel.
 
+The importer writes a `statistics` file for archives with integer columns, with or without scan indexes. Each partition records the minimum, maximum and exact signed 128-bit sum for each integer column. The reader verifies the metadata against the manifest. It can use these bounds to skip partitions and combine statistics for ungrouped aggregates when every row of each surviving partition qualifies. Partial selections still read the values. No results of SQL statements are stored. Existing archives without this file remain readable.
+
+Keep the manifest, statistics, vectors and any scan indexes together as one immutable archive. Reimport the archive to change the data. The metadata checksum covers the manifest and statistics, so replacing a vector in isolation can leave the metadata stale.
+
 The [archive planner](../engine/src/sql/archive/plan.rs) handles single-table projections, filters, grouping, aggregates, ordering and pagination. It has no joins, updates or disk spill. `octet_length` measures bytes. `minute_of_hour` and `minute_start` use signed Unix seconds in UTC. `url_host` extracts hosts from supported HTTP or HTTPS URLs with a path, leaving unmatched strings unchanged.
 
 The default decoded-input cache is 512 MiB per handle. Set `KRUSTDB_COLUMN_CACHE_BYTES=0` to disable retention. This budget excludes active query data, intermediate results and output. Set `KRUSTDB_THREADS` to control parallelism. Rust callers can use `krustdb_engine::sql::archive::Archive::open(path, cache_bytes)`, `query(sql)`, `cached_bytes()` and `clear()`.
@@ -69,7 +73,7 @@ On a constrained reader, large text frequency queries first compute upper bounds
 
 Even without a `scan/` directory, a handle can retain the per-row equality codes it builds for a column. Later queries can reuse them for grouping and distinct counts within the same cache budget. The reader evaluates filters and aggregates on each request. Worker scratch space and filtered text projections are local to the current query.
 
-A complete numeric scan can also retain partition bounds in that budget. Later filters can skip partitions outside the requested range. A filtered count can use a partition's row count when its bounds prove that every row qualifies.
+On older archives, a complete numeric scan can also retain partition bounds in that budget. Later filters can skip partitions outside the requested range. A filtered count can use a partition's row count when its bounds prove that every row qualifies.
 
 An ordered read can skip a partition only when its best possible key cannot enter the requested page. A complete dictionary sort can retain bounds for nonempty strings using the first eight bytes. The reader checks tied prefixes against the full strings and preserves input order for equal keys. These bounds stay in memory and are discarded by `clear()`.
 

@@ -20,7 +20,7 @@ fn partitions(store: &mut Archive, plan: &Plan, batches: &mut [Batch], clustered
     };
     // A numeric sort normally reads its leading key first. Use the bounds
     // obtained from that read before opening large substring inputs.
-    if !text && store.index.is_none() && !store.ranges.contains_key(&c)
+    if !text && store.index.is_none() && store.statistics.is_none() && !store.ranges.contains_key(&c)
         && plan.filters.iter().any(|(_, t)| matches!(t, Test::Contains(..)))
         && store.rows.iter().sum::<usize>() > BLOCK_ROWS
     {

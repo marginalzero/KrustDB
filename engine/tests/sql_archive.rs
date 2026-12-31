@@ -1457,3 +1457,101 @@ fn substring_index_is_exact_across_boundaries_and_cache_evictions() {
     fs::write(root.join("scan/1.grams"), b"truncated").unwrap();
     assert!(Archive::open(root, 0).unwrap().query(sql[0]).is_err());
 }
+
+fn write_stats(root: &Path, records: &[(i64, i64, i128)]) {
+    use sha2::{Digest, Sha256};
+    let manifest = fs::read(root.join("columns")).unwrap();
+    let mut bytes = b"KrustStats1\n".to_vec();
+    for (lo, hi, total) in records {
+        bytes.extend(lo.to_le_bytes());
+        bytes.extend(hi.to_le_bytes());
+        bytes.extend(total.to_le_bytes());
+    }
+    let digest = Sha256::new().chain_update(manifest).chain_update(&bytes).finalize();
+    bytes.extend(digest);
+    fs::write(root.join("statistics"), bytes).unwrap();
+}
+
+#[test]
+fn partition_statistics_require_whole_coverage_and_count_split_work_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 65_539usize;
+    fs::write(root.join("columns"), format!("KrustColumns1 series\n{n} 4 1\nk long\nv long\n")).unwrap();
+    let mut records = Vec::new();
+    for (p, (k, v)) in [
+        (vec![1; n], vec![i64::MAX; n]),
+        (vec![2, 2, 3, 3], vec![i64::MIN, 5, -7, i64::MAX]),
+        (vec![4], vec![i64::MIN]),
+    ].into_iter().enumerate() {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        for xs in [&k, &v] {
+            records.push((*xs.iter().min().unwrap(), *xs.iter().max().unwrap(), xs.iter().copied().map(i128::from).sum()));
+        }
+        vector(&path, "0", Column::Longs(k.into()));
+        vector(&path, "1", Column::Longs(v.into()));
+    }
+    let tests = [
+        "SELECT SUM(v),AVG(v),MAX(v),MIN(v),COUNT(*),SUM(v+5),SUM(v-2),AVG(k) FROM series",
+        "SELECT SUM(v),AVG(v),MIN(v),MAX(v),COUNT(*) FROM series WHERE k=1",
+        "SELECT SUM(v),AVG(v),MIN(v),MAX(v),COUNT(*) FROM series WHERE k>=2 AND k<=3",
+        "SELECT SUM(v),AVG(v),MIN(v),MAX(v),COUNT(*) FROM series WHERE k=2",
+        "SELECT SUM(v),AVG(v),MIN(v),MAX(v),COUNT(*) FROM series WHERE k IN (1,3)",
+        "SELECT SUM(v),AVG(v),MIN(v),MAX(v),COUNT(*) FROM series WHERE k=9",
+        "SELECT COUNT(*),SUM(v),MIN(v),COUNT(DISTINCT v) FROM series",
+        "SELECT SUM(v) FROM series HAVING COUNT(*)<100",
+        "SELECT SUM(v) FROM series LIMIT 1 OFFSET 1",
+        "SELECT k, SUM(v),AVG(v) FROM series GROUP BY k ORDER BY k",
+    ];
+    let mut legacy = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = tests.iter().map(|q| legacy.query(q).unwrap()).collect();
+    assert_eq!(expected[1].rows[0][0], decimal(i128::from(i64::MAX) * n as i128));
+    assert_eq!(expected[3].rows[0][0], decimal(i128::from(i64::MIN) + 5));
+    assert_eq!(expected[5].rows[0], vec![Null, Null, Null, Null, N(0)]);
+    write_stats(root, &records);
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        for cache in [0, 1 << 22] {
+            let mut db = Archive::open(root, cache).unwrap();
+            for i in (0..tests.len()).chain((0..tests.len()).rev()) {
+                assert_eq!(db.query(tests[i]).unwrap(), expected[i], "{}", tests[i]);
+                assert!(db.cached_bytes() <= cache);
+            }
+        }
+    }
+    // Metadata suffices only for whole partitions. Force a data read
+    // to fail so a partial selection cannot accidentally use full totals.
+    fs::remove_file(root.join("1/1")).unwrap();
+    let mut db = Archive::open(root, 0).unwrap();
+    assert_eq!(db.query(tests[2]).unwrap(), expected[2]);
+    assert!(db.query(tests[3]).is_err());
+}
+
+#[test]
+fn column_statistics_check_layout_checksum_bounds_and_total() {
+    let dir = fixture();
+    let root = dir.path();
+    let mut records = [(1, 4, 11), (-2, 9, 20), (-1, 3601, 3780), (1, 4, 10), (-1, 6, 10), (119, 3661, 10981)];
+    let path = root.join("statistics");
+    write_stats(root, &records);
+    let mut db = Archive::open(root, 0).unwrap();
+    assert_eq!(db.query("SELECT SUM(qty),MIN(id),MAX(ts) FROM sales").unwrap().rows, vec![vec![decimal(30), N(1), N(3661)]]);
+    let valid = fs::read(&path).unwrap();
+    let mut damaged = valid.clone();
+    damaged[20] ^= 1;
+    fs::write(&path, &damaged).unwrap();
+    assert!(Archive::open(root, 0).is_err());
+    fs::write(&path, &valid[..valid.len()-1]).unwrap();
+    assert!(Archive::open(root, 0).is_err());
+    records[0] = (1, 4, 20);
+    write_stats(root, &records);
+    assert!(Archive::open(root, 0).is_err());
+    records[0] = (4, 1, 10);
+    write_stats(root, &records);
+    assert!(Archive::open(root, 0).is_err());
+    fs::write(&path, &valid).unwrap();
+    let manifest = fs::read_to_string(root.join("columns")).unwrap().replace("sales", "other");
+    fs::write(root.join("columns"), manifest).unwrap();
+    assert!(Archive::open(root, 0).is_err());
+}

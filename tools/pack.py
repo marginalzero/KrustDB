@@ -5,6 +5,7 @@ Text uses a dictionary local to a part, with offsets and a byte vector.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -49,14 +50,28 @@ def write_vector(path, tag, payload, codec, block_size=BLOCK):
         os.fsync(out.fileno())
 
 
-def number(path, column, codec, block_size=BLOCK):
+def integer_statistics(values, lo, hi):
+    # At most one million signed integers per partition. The high and
+    # low halves each fit in an int64 reduction, including at the limits.
+    if values.dtype.itemsize < 8:
+        total = int(values.sum(dtype=np.int64))
+    else:
+        halves = values.view("<u4").reshape(-1, 2)
+        low = int(halves[:, 0].sum(dtype=np.int64))
+        high = int(halves[:, 1].view("<i4").sum(dtype=np.int64))
+        total = (high << 32) + low
+    return struct.pack("<qq", lo, hi) + total.to_bytes(16, "little", signed=True)
+
+
+def number(path, column, codec, block_size=BLOCK, statistics=False):
     bounds = pc.min_max(column).as_py()
     lo, hi = bounds["min"], bounds["max"]
     for tag, dtype in [(4, "u1"), (5, "<i2"), (6, "<i4"), (7, "<i8")]:
         limits = np.iinfo(dtype)
         if limits.min <= lo and hi <= limits.max:
-            write_vector(path, tag, column.to_numpy().astype(dtype, copy=False), codec, block_size)
-            return
+            values = column.to_numpy().astype(dtype, copy=False)
+            write_vector(path, tag, values, codec, block_size)
+            return integer_statistics(values, lo, hi) if statistics else b""
     raise ValueError("value outside signed 64-bit range")
 
 
@@ -67,8 +82,7 @@ def save_part(root, index, column, text, indexed=False, compression="zstd"):
     target = root / str(index)
     block = 1 << 16 if indexed else BLOCK
     if not text:
-        number(target, column, codec, block)
-        return
+        return number(target, column, codec, block, statistics=True)
     encoded = pc.dictionary_encode(column)
     dictionary = encoded.dictionary
     if pa.types.is_binary(dictionary.type):
@@ -92,6 +106,7 @@ def save_part(root, index, column, text, indexed=False, compression="zstd"):
     # Match the substring filter's block size to bound read amplification.
     write_vector(target.with_suffix(".str"), 4, memoryview(data or b"")[base:end], codec,
                  (1 << 14) if indexed else BLOCK)
+    return b""
 
 
 def import_table(paths, dest, name, batch_size, workers, indexer=None, compression="zstd"):
@@ -117,6 +132,7 @@ def import_table(paths, dest, name, batch_size, workers, indexer=None, compressi
     dest.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".columns-", dir=dest.parent))
     counts = []
+    stats = bytearray(b"KrustStats1\n")
     try:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             for path in paths:
@@ -133,7 +149,7 @@ def import_table(paths, dest, name, batch_size, workers, indexer=None, compressi
                     jobs = [executor.submit(save_part, part, i, col, kinds[i] == "text", indexer is not None, compression)
                             for i, col in enumerate(batch.columns)]
                     for job in jobs:
-                        job.result()
+                        stats.extend(job.result())
                     counts.append(batch.num_rows)
                     print(f"part {len(counts)}: {sum(counts)} rows", flush=True)
         if not counts:
@@ -145,6 +161,14 @@ def import_table(paths, dest, name, batch_size, workers, indexer=None, compressi
                 print(field.name, kind, file=manifest)
             manifest.flush()
             os.fsync(manifest.fileno())
+        if "long" in kinds:
+            digest = hashlib.sha256((stage / "columns").read_bytes())
+            digest.update(stats)
+            with (stage / "statistics").open("xb") as out:
+                out.write(stats)
+                out.write(digest.digest())
+                out.flush()
+                os.fsync(out.fileno())
         if indexer is not None:
             del batch
             pa.default_memory_pool().release_unused()

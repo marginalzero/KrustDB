@@ -577,14 +577,18 @@ fn prepare(
     for expr in &plan.keys {
         expr.physical_inputs(&mut key_inputs);
     }
-    // Numeric ranges in a validated index are exact. When all rows of
-    // each surviving partition qualify, an ungrouped extremum can use
-    // those bounds without decoding a column solely for its endpoints.
-    let whole_parts = plan.keys.is_empty() && store.index.is_some()
+    // Statistics apply only when every row of each surviving partition
+    // qualifies. A partial selection still needs the original input.
+    let whole_parts = plan.keys.is_empty() && (store.index.is_some() || store.statistics.is_some())
         && live.iter().all(|&p| selected[p].is_none());
     let mut measure_inputs = Vec::new();
     for (i, f) in plan.fields.iter().enumerate() {
         if whole_parts && matches!(f, Field::Min(Scalar::Number(..)) | Field::Max(Scalar::Number(..))) {
+            continue;
+        }
+        if whole_parts && store.statistics.is_some()
+            && matches!(f, Field::Sum(Scalar::Number(..)) | Field::Avg(Scalar::Number(..)))
+        {
             continue;
         }
         if (plan.aggregate || plan.order.iter().any(|&(index, _)| index == i))
@@ -753,12 +757,18 @@ fn aggregate(store: &Archive, plan: &Plan, batches: &[Batch], jobs: &[Work]) -> 
         return Ok(Vec::new());
     }
     let mut totals = std::collections::HashMap::new();
+    let whole_parts = jobs.iter().all(|job| job.rows.is_none());
     let mut values = Vec::new();
     for f in &plan.fields[..plan.metadata.len()] {
         let value = match f {
             Field::Count => SqlValue::BigInt(n as i64),
             Field::Sum(Scalar::Number(c, delta)) | Field::Avg(Scalar::Number(c, delta)) => {
                 let total = totals.entry(*c).or_insert_with(|| {
+                    if whole_parts && let Some(stats) = &store.statistics {
+                        // Split jobs from the same partition must contribute
+                        // its column total once, regardless of worker count.
+                        return jobs.iter().filter(|j| j.range.start == 0).map(|j| stats[*c].sums[j.part]).sum::<i128>();
+                    }
                     pool::collect_parallel(jobs.len(), |i| {
                         let j = &jobs[i];
                         let xs = &batches[j.part].page(*c).values;
@@ -778,15 +788,16 @@ fn aggregate(store: &Archive, plan: &Plan, batches: &[Batch], jobs: &[Work]) -> 
                 sum(n, total, matches!(f, Field::Avg(_)))
             }
             Field::Min(Scalar::Number(c, delta)) | Field::Max(Scalar::Number(c, delta))
-                if jobs.iter().all(|job| job.rows.is_none()) =>
+                if whole_parts =>
             {
                 // Read each partition's range once even if the scheduler
-                // split it into several jobs. Unindexed pages compute
-                // these exact bounds during decoding.
+                // split it into several jobs. Older archives can still
+                // compute the exact bounds during decoding.
                 let ranges = jobs.iter().filter(|job| job.range.start == 0)
-                    .map(|job| match &store.index {
-                        Some(index) => index.ranges[*c][job.part],
-                        None => batches[job.part].page(*c).bounds.expect("numeric page"),
+                    .map(|job| match (&store.index, &store.statistics) {
+                        (Some(index), _) => index.ranges[*c][job.part],
+                        (_, Some(stats)) => stats[*c].ranges[job.part],
+                        _ => batches[job.part].page(*c).bounds.expect("numeric page"),
                     });
                 let value = if matches!(f, Field::Min(_)) {
                     ranges.map(|(lo, _)| lo).min()
