@@ -1643,7 +1643,11 @@ fn sparse_integer_runs_preserve_row_order_ranges_and_filter_intersections() {
             3 => i32::MAX,
             _ => p as i32,
         }).collect();
-        let flags = (0..len).map(|i| [2u8, 1, 7, 0, 255][(i / 64 + p) % 5]).collect();
+        // Include a run longer than 65535 rows in the compact byte
+        // representation, next to short runs and a partial last part.
+        let flags = (0..len).map(|i| {
+            if (300_000..380_017).contains(&i) { 255 } else { [2u8, 1, 7, 0, 255][(i / 64 + p) % 5] }
+        }).collect();
         let amounts = (0..len).map(|i| ((i / 34_567) as i16) - 9).collect();
         vector(&path, "0", Column::Bytes(flags));
         vector(&path, "1", Column::Ints(region.into()));
@@ -1666,6 +1670,8 @@ fn sparse_integer_runs_preserve_row_order_ranges_and_filter_intersections() {
     let reference: Vec<_> = queries.iter().map(|q| normal.query(q).unwrap()).collect();
     Archive::build_index(root).unwrap();
     for c in 0..3 { assert!(root.join(format!("scan/{c}.runs")).is_file()); }
+    assert!(fs::read(root.join("scan/0.runs")).unwrap().starts_with(b"RUN2"));
+    assert!(fs::read(root.join("scan/1.runs")).unwrap().starts_with(b"RUN1"));
     assert!(!root.join("scan/3.runs").exists());
     for budget in [0, 4096, 8 << 20] {
         let mut db = Archive::open(root, budget).unwrap();
