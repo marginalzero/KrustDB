@@ -578,7 +578,7 @@ fn sum_page(values: &Numbers, rows: Range<usize>) -> i128 {
         Numbers::Byte(xs) => i128::from(simd::sum_u8(&xs[rows])),
         Numbers::Short(xs) => i128::from(simd::sum_i16(&xs[rows])),
         Numbers::Int(xs) => i128::from(simd::sum_i32(&xs[rows])),
-        Numbers::Long(xs) => xs[rows].iter().map(|&v| i128::from(v)).sum(),
+        Numbers::Long(xs) => simd::sum_i64(&xs[rows]),
     }
 }
 
