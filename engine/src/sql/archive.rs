@@ -114,6 +114,12 @@ impl Page {
     }
 
     fn load(path: &Path, rows: usize, text: bool, offsets_only: bool) -> Result<Self> {
+        Self::load_with_buffer(path, rows, text, offsets_only, None)
+    }
+
+    fn load_with_buffer(
+        path: &Path, rows: usize, text: bool, offsets_only: bool, buffer: Option<(&mut Arc<Vec<u8>>, usize)>,
+    ) -> Result<Self> {
         let vector = |p: &Path| match storage::load_value_in(&mut crate::fs::RealFs::scan(), p).map_err(|e| format!("{}: {e}", p.display()))? {
             Value::Vector(v) => Ok(v),
             _ => Err(format!("{}: expected a vector", p.display())),
@@ -137,8 +143,16 @@ impl Page {
             let bytes = if offsets_only {
                 None
             } else {
-                let Column::Bytes(bytes) = vector(&path.with_extension("str"))? else {
-                    return Err("invalid dictionary bytes".into());
+                let data_path = path.with_extension("str");
+                let len = *offsets.last().unwrap() as usize;
+                let bytes = if let Some((scratch, allowance)) = buffer && len > allowance
+                    && let Some(data) = crate::encoded::byte_buffer(&mut crate::fs::RealFs::scan(), &data_path, len, scratch)
+                        .map_err(|e| format!("{}: {e}", data_path.display()))?
+                {
+                    data
+                } else {
+                    let Column::Bytes(data) = vector(&data_path)? else { return Err("invalid dictionary bytes".into()); };
+                    data
                 };
                 let utf8 = std::str::from_utf8(&bytes).map_err(|_| "invalid dictionary UTF-8")?;
                 if offsets.last().copied().unwrap() as usize != bytes.len()

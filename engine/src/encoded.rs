@@ -486,18 +486,18 @@ impl Directory {
     /// Decode plain Zstandard and LZ4 blocks into the final image. Each
     /// task owns whole blocks of one already pinned mapping. Keep allocation
     /// bounded even if a damaged file advertises a huge logical extent.
-    fn column_image(&self, bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    fn column_image(&self, bytes: &[u8], output: &mut Vec<u8>, limit: u64) -> io::Result<bool> {
         if self.options.encrypt || !matches!(self.options.codec, Codec::Zstd | Codec::Lz4)
-            || !(512 * 1024..=64 * 1024 * 1024).contains(&self.logical)
+            || !(512 * 1024..=limit).contains(&self.logical)
             || !crate::memory::fits_scratch(self.logical as usize)
             || self.blocks.iter().any(|b| b.encrypted || (b.codec != Codec::Raw && b.codec != self.options.codec))
         {
-            return Ok(None);
+            return Ok(false);
         }
         let n = self.logical as usize;
-        let mut output = Vec::new();
-        if output.try_reserve_exact(n).is_err() {
-            return Ok(None);
+        if n > output.capacity() {
+            output.clear();
+            if output.try_reserve_exact(n).is_err() { return Ok(false); }
         }
         output.resize(n, 0);
         let size = self.options.block_size();
@@ -531,7 +531,7 @@ impl Directory {
             part?;
         }
         drop(pieces);
-        Ok(Some(output))
+        Ok(true)
     }
 
     /// q's `compressedLength`: blocks, magic and the plain footer.
@@ -563,6 +563,30 @@ pub fn map(fs: &mut dyn FileSystem, path: &Path, master: Option<&Key>) -> io::Re
     map_selected(fs, path, master, None)
 }
 
+/// Decode an ordinary byte column into worker-owned space. A caller
+/// must supply its expected byte count independently of the compressed
+/// directory. Noncanonical columns go through the regular object reader.
+#[cfg(feature = "sql")]
+pub(crate) fn byte_buffer(
+    fs: &mut dyn FileSystem, path: &Path, len: usize, buffer: &mut Arc<Vec<u8>>,
+) -> io::Result<Option<crate::Items<u8>>> {
+    const LIMIT: u64 = 256 << 20;
+    if !(512 * 1024..=LIMIT as usize - 16).contains(&len) { return Ok(None); }
+    let mapped = fs.map(path)?;
+    let bytes = mapped.bytes();
+    if !is_encoded(bytes) { return Ok(None); }
+    let directory = Directory::read(bytes.len() as u64, &mut |at, n| slice(bytes, at, n), None)?;
+    if directory.logical != len as u64 + 16 { return Ok(None); }
+    // A retained view must remain immutable. Only recycle the previous
+    // allocation when this worker owns its last reference.
+    if Arc::get_mut(buffer).is_none() { *buffer = Arc::default(); }
+    let data = Arc::get_mut(buffer).unwrap();
+    if !directory.column_image(bytes, data, LIMIT)? || data[..4] != [0xfe, 0x20, 4, 0] {
+        return Ok(None);
+    }
+    Ok(Some(crate::Items::mapped(buffer.clone(), 16, len)))
+}
+
 /// When probing a canonical fixed column, retain just the header and the
 /// requested item. Validate every block in order even for a missing row.
 /// The caller uses the returned row index against this projected column.
@@ -573,7 +597,8 @@ pub(crate) fn map_selected(fs: &mut dyn FileSystem, path: &Path, master: Option<
         return Ok(region);
     }
     let directory = Directory::read(bytes.len() as u64, &mut |offset, n| slice(bytes, offset, n), master)?;
-    if row.is_none() && let Some(image) = directory.column_image(bytes)? {
+    let mut image = Vec::new();
+    if row.is_none() && directory.column_image(bytes, &mut image, 64 << 20)? {
         return Ok(Arc::new(image));
     }
     let mut logical = Vec::new();
@@ -630,6 +655,42 @@ pub(crate) fn header(fs: &mut dyn FileSystem, path: &Path, master: Option<&Key>)
     let value = result?;
     closed?;
     Ok(value)
+}
+
+#[cfg(all(test, feature = "sql"))]
+#[test]
+fn dictionary_scratch_recycles_only_unshared_validated_buffers() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("payload");
+    let n = 610_013;
+    let mut scratch = Arc::default();
+    let mut fs = fs::RealFs::new();
+    for algorithm in [4, 5] {
+        let options = Options::from_q(16, algorithm, 1).unwrap().unwrap();
+        let save = |tag, byte| {
+            let mut payload = vec![0xfe, 0x20, tag, 0];
+            payload.resize(16, 0);
+            payload.resize(n + 16, byte);
+            std::fs::write(&path, encode(&payload, &options, None).unwrap()).unwrap();
+        };
+        save(4, 71);
+        let first = byte_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+        assert!(first.iter().all(|&b| b == 71));
+        save(4, 12);
+        let second = byte_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+        assert!(first.iter().all(|&b| b == 71));
+        assert!(second.iter().all(|&b| b == 12));
+        let ptr = scratch.as_ptr();
+        drop(second);
+        save(4, 98);
+        let third = byte_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+        assert_eq!(ptr, scratch.as_ptr());
+        assert!(third.iter().all(|&b| b == 98));
+        assert!(byte_buffer(&mut fs, &path, n - 1, &mut scratch).unwrap().is_none());
+        save(10, 65);
+        assert!(byte_buffer(&mut fs, &path, n, &mut scratch).unwrap().is_none());
+        assert!(third.iter().all(|&b| b == 98));
+    }
 }
 
 #[test]

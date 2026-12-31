@@ -1,7 +1,131 @@
 //! Partial reductions for text keys derived from one dictionary. Transform
 //! each live dictionary entry once, then merge by actual bytes.
-use super::{Batch, BinaryOp, Cell, Field, Metric, Plan, Row, Scalar, Winner, Work, compare, frequencies, host, pool};
+use super::{Archive, Batch, BinaryOp, Cell, Field, Metric, Page, Plan, Result, Row, Scalar, Test, Winner, Work, compare, frequencies, host, pool};
+use super::super::Dictionary;
 use crate::fast_hash::{FastHashMap, FastHashSet};
+use std::sync::{Arc, Mutex};
+
+// Keep a sparse dictionary only in the current query. Reuse the row
+// codes and replace unreferenced spellings with zero-length spans.
+fn selected_text(page: &Page, rows: &[u32]) -> Dictionary {
+    let dict = page.text.as_ref().unwrap();
+    let mut ids: Vec<_> = rows.iter().map(|&r| page.values.get(r as usize) as usize).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut offsets = vec![0; dict.len() + 1];
+    let mut bytes = Vec::new();
+    let mut next = 0;
+    for id in ids {
+        offsets[next..=id].fill(bytes.len() as i32);
+        next = id + 1;
+        bytes.extend_from_slice(dict.get(id));
+    }
+    offsets[next..].fill(bytes.len() as i32);
+    Dictionary { offsets: offsets.into(), bytes: Some(bytes.into()) }
+}
+
+/// Bound the number of unindexed text pages held simultaneously by
+/// the executor. Fully validate each page before filtering. Group and
+/// distinct keys need complete inputs for reusable equality encoding.
+pub(super) fn stream_filter(
+    store: &mut Archive, plan: &Plan, batches: &mut [Batch], live: &mut Vec<usize>,
+    selected: &mut [Option<Vec<u32>>], col: usize, test: &Test,
+) -> Result<bool> {
+    // This estimate chooses between two exact scan strategies. Actual
+    // page sizes, including dictionaries, govern cache admission below.
+    const ESTIMATED_BYTES_PER_ROW: usize = 32;
+    let width = pool::query_threads(0);
+    if live.len() <= width || !plan.aggregate || store.index.is_some()
+        || live.iter().map(|&p| batches[p].len).sum::<usize>().saturating_mul(ESTIMATED_BYTES_PER_ROW) <= store.capacity
+        || plan.filters.iter().filter(|(c, _)| *c == col).count() != 1
+    {
+        return Ok(false);
+    }
+    let mut inputs = Vec::new();
+    for key in &plan.keys { key.inputs(&mut inputs); }
+    if inputs.contains(&col) { return Ok(false); }
+    let mut bytes = false;
+    let mut lengths = false;
+    for f in &plan.fields {
+        let Some(x) = f.input() else { continue; };
+        inputs.clear();
+        x.inputs(&mut inputs);
+        if !inputs.contains(&col) { continue; }
+        if matches!(f, Field::Distinct(_)) { return Ok(false); }
+        if matches!(x, Scalar::Length(_)) { lengths = true; } else { bytes = true; }
+    }
+    // For a scan larger than the page budget, read each missing page
+    // on the worker that will use it and drop it there. Avoid displacing
+    // other cached inputs with a sequence of one-use dictionaries.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    store.tick = store.tick.wrapping_add(1);
+    let allowance = store.capacity / live.len();
+    let previous: Vec<_> = live.iter().map(|&p| {
+        let cached = store.pages.get_mut(&(p, col)).map(|(page, age)| {
+            *age = store.tick;
+            page.clone()
+        });
+        (cached, Mutex::new(selected[p].take()))
+    }).collect();
+    let read = |j: usize, buffer: &mut Arc<Vec<u8>>| {
+        let p = live[j];
+        let len = batches[p].len;
+        let page = match &previous[j].0 {
+            Some(page) => page.clone(),
+            None => {
+                let path = store.root.join(p.to_string()).join(col.to_string());
+                Arc::new(Page::load_with_buffer(&path, len, true, false, Some((buffer, allowance)))?)
+            }
+        };
+        let before = previous[j].1.lock().unwrap().take();
+        let rows = match super::constant_test(&page, test) {
+            Some(true) => before,
+            Some(false) => Some(Vec::new()),
+            None => Some(super::select(&page, len, before, test)),
+        };
+        // Retain small complete dictionaries if the budget permits.
+        // Recycled buffers and projected dictionaries never enter the cache.
+        if previous[j].0.is_none() && page.size() <= allowance {
+            return Ok::<_, String>((p, rows, Some(page), true));
+        }
+        if (!bytes && !lengths) || rows.as_ref().is_some_and(Vec::is_empty) {
+            return Ok((p, rows, None, false));
+        }
+        let text = if !bytes {
+            Dictionary { offsets: page.text.as_ref().unwrap().offsets.clone(), bytes: None }
+        } else if let Some(ids) = &rows && ids.len() < len / 16 {
+            selected_text(&page, ids)
+        } else {
+            return Ok((p, rows, Some(page), false));
+        };
+        let projected = Page {
+            values: page.values.clone(), text: Some(text), bounds: None, blocks: Vec::new(), window: None,
+        };
+        Ok((p, rows, Some(Arc::new(projected)), false))
+    };
+    let next = AtomicUsize::new(0);
+    let parts = pool::collect_parallel(width, |_| {
+        let mut buffer = Arc::default();
+        let mut pages = Vec::new();
+        loop {
+            let j = next.fetch_add(1, Ordering::Relaxed);
+            if j >= live.len() { break; }
+            pages.push(read(j, &mut buffer)?);
+        }
+        Ok::<_, String>(pages)
+    });
+    let mut pages: Vec<_> = parts.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+    pages.sort_unstable_by_key(|entry| entry.0);
+    for (p, rows, data, admit) in pages {
+        if admit && let Some(page) = &data && store.reserve(page.size()) {
+            store.pages.insert((p, col), (page.clone(), store.tick));
+        }
+        selected[p] = rows;
+        batches[p].pages[col] = data;
+    }
+    live.retain(|&p| selected[p].as_ref().is_none_or(|r| !r.is_empty()));
+    Ok(true)
+}
 
 #[derive(Clone, Copy)]
 struct Summary<'a> {

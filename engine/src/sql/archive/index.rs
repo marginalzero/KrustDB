@@ -170,15 +170,16 @@ impl Archive {
     pub(super) fn indexed_keys(
         &mut self, plan: &mut Plan, batches: &mut [Batch], selected: &mut [Option<Vec<u32>>],
     ) -> Result<()> {
-        let Some(index) = &self.index else { return Ok(()); };
-        if !plan.aggregate { return Ok(()); }
+        if !plan.aggregate || (self.index.is_none() && self.codes.is_empty()) { return Ok(()); }
         // Use precisely the same pruning proof as the predicate pass. Do
         // not open a large equality stream for a pruned date or tenant.
         let mut needed = vec![true; self.rows.len()];
-        for (c, t) in &plan.filters {
-            if !self.columns[*c].1 {
-                for (keep, &bounds) in needed.iter_mut().zip(&index.ranges[*c]) {
-                    *keep &= super::execute::range_test(bounds, t) != Some(false);
+        if let Some(index) = &self.index {
+            for (c, t) in &plan.filters {
+                if !self.columns[*c].1 {
+                    for (keep, &bounds) in needed.iter_mut().zip(&index.ranges[*c]) {
+                        *keep &= super::execute::range_test(bounds, t) != Some(false);
+                    }
                 }
             }
         }
@@ -212,7 +213,19 @@ impl Archive {
         for (c, t) in &plan.filters {
             if !matches!(t, Test::Text(s, _) if s.is_empty()) { use_ids[*c] = false; }
         }
-        for (c, enabled) in use_ids.iter_mut().enumerate() { *enabled &= index.columns[c] & IDS != 0; }
+        for (c, enabled) in use_ids.iter_mut().enumerate() {
+            if !*enabled { continue; }
+            *enabled = match &self.index {
+                Some(index) => index.columns[c] & IDS != 0,
+                // A previous scan may already have canonicalized every
+                // row of this column. Bind those immutable inputs before
+                // fetching raw pages can evict them from a small cache.
+                None => self.codes.get(&c).is_some_and(|(codes, _)| {
+                    codes.ids.iter().all(|v| !v.is_empty())
+                        && (0..self.rows.len()).any(|p| !self.pages.contains_key(&(p, c)))
+                }),
+            };
+        }
         let cap = plan.skip.saturating_add(plan.take);
         let leading = if self.rows.len() > 1 && (1..=128).contains(&cap)
             && plan.filters.is_empty() && plan.order.is_empty() && plan.having.is_none()

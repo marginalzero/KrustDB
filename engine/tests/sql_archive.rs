@@ -221,6 +221,71 @@ fn rejects_unsupported_queries_and_malformed_dictionaries() {
 }
 
 #[test]
+fn unindexed_equality_codes_survive_eviction_without_freezing_the_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let part = root.join("0");
+    fs::create_dir(&part).unwrap();
+    fs::write(root.join("columns"), "KrustColumns1 events\n131072\ncategory long\nactive long\n").unwrap();
+    vector(&part, "0", Column::Longs((0..131_072).map(|x| i64::from(x % 8)).collect()));
+    vector(&part, "1", Column::Bytes((0..131_072).map(|x| (x % 2) as u8).collect()));
+    // Fit the canonical IDs but not the raw long vector.
+    let cap = 600_000;
+    let mut db = Archive::open(root, cap).unwrap();
+    assert_eq!(db.query("SELECT COUNT(DISTINCT category) FROM events").unwrap().rows, vec![vec![N(8)]]);
+    assert!(db.cached_bytes() <= cap);
+    // A covered query should need no second read of the evicted vector.
+    fs::remove_file(part.join("0")).unwrap();
+    assert_eq!(db.query("SELECT COUNT(*) FROM events GROUP BY category LIMIT 2").unwrap().rows,
+        vec![vec![N(16_384)], vec![N(16_384)]]);
+    assert_eq!(db.query("SELECT COUNT(DISTINCT category) FROM events WHERE active = 1").unwrap().rows, vec![vec![N(4)]]);
+    db.clear();
+    assert!(db.query("SELECT COUNT(DISTINCT category) FROM events").is_err());
+}
+
+#[test]
+fn unindexed_text_filters_retain_only_the_current_query_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let counts = vec!["1025"; 32].join(" ");
+    fs::write(root.join("columns"), format!("KrustColumns1 logs\n{counts}\nkind long\nword text\n")).unwrap();
+    for p in 0..32 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let labels = ["", "common", "hit-small", "hit-ü", "rest"];
+        let mut offsets = vec![0i32];
+        for s in labels { offsets.push(offsets.last().unwrap() + s.len() as i32); }
+        let ids = (0..1025).map(|i| match i {
+            0 => 2, 1024 => 3, 1..30 => 0, 30..500 => 4, _ => 1,
+        }).collect::<Vec<u8>>();
+        vector(&path, "0", Column::Bytes(vec![p % 2; 1025].into()));
+        vector(&path, "1", Column::Bytes(ids.into()));
+        vector(&path, "1.off", Column::Ints(offsets.into()));
+        vector(&path, "1.str", Column::Bytes(labels.concat().into_bytes().into()));
+    }
+    let queries = [
+        "SELECT COUNT(*) FROM logs WHERE word LIKE '%hit%'",
+        "SELECT kind, MIN(word), MAX(word), COUNT(*) FROM logs WHERE word LIKE '%hit%' GROUP BY kind ORDER BY 1",
+        "SELECT kind, COUNT(*), SUM(OCTET_LENGTH(word)) FROM logs WHERE word <> '' GROUP BY kind ORDER BY 1",
+        "SELECT MIN(word), MAX(word) FROM logs WHERE word NOT LIKE '%hit%'",
+        "SELECT COUNT(DISTINCT word) FROM logs WHERE word LIKE '%hit%'",
+        "SELECT kind, COUNT(*) FROM logs WHERE word LIKE '%hit%' AND word <> 'hit-small' GROUP BY kind ORDER BY 1",
+        "SELECT MIN(word), MAX(word), COUNT(DISTINCT word) FROM logs",
+    ];
+    let mut reference = Archive::open(root, 16 << 20).unwrap();
+    let expected: Vec<_> = queries.iter().map(|s| reference.query(s).unwrap().rows).collect();
+    assert_eq!(expected[0], vec![vec![N(64)]]);
+    assert_eq!(expected[1][0], vec![N(0), text("hit-small"), text("hit-ü"), N(32)]);
+    for budget in [0, 8192, 140_000] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for i in (0..queries.len()).chain((0..queries.len()).rev()) {
+            assert_eq!(db.query(queries[i]).unwrap().rows, expected[i], "{}", queries[i]);
+            assert!(db.cached_bytes() <= budget);
+        }
+    }
+}
+
+#[test]
 fn unordered_groups_keep_later_matches_and_reload_excluded_key_frames() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

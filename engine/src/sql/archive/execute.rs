@@ -519,6 +519,11 @@ fn prepare(
             }
             continue;
         }
+        if store.columns[col].1
+            && dictionary::stream_filter(store, plan, batches, &mut live, &mut selected, col, test)?
+        {
+            continue;
+        }
         let mut scan = Vec::new();
         if !store.columns[col].1 && let Some(index) = &store.index {
             live.retain(|&p| match range_test(index.ranges[col][p], test) {
