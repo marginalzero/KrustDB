@@ -66,7 +66,7 @@ pub(crate) fn sum_long_column(xs: &crate::Items<i64>, threads: usize) -> i64 {
         } else {
             sum_packed::<_, false>(scan.data, threads)
         }
-    } else if let Some(words) = xs.narrow_words(threads) {
+    } else if let Some(words) = xs.sum_words(threads) {
         sum_packed::<_, false>(words, threads)
     } else {
         sum_long_parallel(xs, threads)
