@@ -26,6 +26,10 @@ fn block(dict: &Dictionary, id: usize) -> usize {
     (HEADER + dict.offsets[id] as usize) / UNIT
 }
 
+fn end_block(dict: &Dictionary, id: usize) -> usize {
+    (HEADER + dict.offsets[id + 1] as usize - 1) / UNIT
+}
+
 pub(super) fn build(dest: &Path, col: usize, batches: &[Batch]) -> io::Result<bool> {
     let dicts: Vec<_> = batches.iter().map(|b| b.page(col).text.as_ref().unwrap()).collect();
     let bytes: usize = dicts.iter().map(|d| *d.offsets.last().unwrap() as usize).sum();
@@ -41,10 +45,20 @@ pub(super) fn build(dest: &Path, col: usize, batches: &[Batch]) -> io::Result<bo
             let group = block(dict, id);
             let base = group / 64 * SLOTS;
             let flag = 1u64 << (group % 64);
-            // Assign the entire spelling to its starting block, including
-            // trigrams that cross physical compression boundaries.
-            for tri in dict.get(id).windows(3) {
-                page[base + bucket(tri)] |= flag;
+            // Every trigram of a spanning spelling must be present at
+            // both endpoints. The number of intervening blocks is immaterial.
+            let end = end_block(dict, id);
+            let value = dict.get(id);
+            if end == group {
+                for tri in value.windows(3) { page[base + bucket(tri)] |= flag; }
+            } else {
+                let end_base = end / 64 * SLOTS;
+                let end_flag = 1u64 << (end % 64);
+                for tri in value.windows(3) {
+                    let slot = bucket(tri);
+                    page[base + slot] |= flag;
+                    page[end_base + slot] |= end_flag;
+                }
             }
         }
         page
@@ -133,6 +147,7 @@ pub(super) fn apply(store: &mut Archive, plan: &Plan, batches: &mut [Batch], liv
     let mut inputs = Vec::new();
     for x in plan.fields.iter().filter_map(Field::input) { x.inputs(&mut inputs); }
     let project = inputs.contains(&col);
+    let endpoints = store.index.as_ref().is_some_and(|i| i.columns[col] & super::index::GRAM_ENDS != 0);
     let output = pool::collect_parallel(live.len(), |i| {
         let p = live[i];
         let b = &batches[p];
@@ -144,12 +159,15 @@ pub(super) fn apply(store: &mut Archive, plan: &Plan, batches: &mut [Batch], liv
         } else {
             vec![u64::MAX; words(dict)]
         };
+        // Keep the original membership proof. A preceding predicate
+        // restricts where values start, not where their final bytes lie.
+        let ends = masks.as_ref().filter(|_| endpoints).map(|m| m[p].as_slice());
         let mut sparse = Vec::new();
         if let Some(rows) = &selected[p] && rows.len() <= b.len / 256 {
             for &r in rows {
                 let id = page.values.get(r as usize) as usize;
                 let k = block(dict, id);
-                if bits[k / 64] & (1 << (k % 64)) != 0 { sparse.push(id); }
+                if bits[k / 64] & (1 << (k % 64)) != 0 && possible_end(dict, id, ends) { sparse.push(id); }
             }
             sparse.sort_unstable();
             sparse.dedup();
@@ -163,7 +181,8 @@ pub(super) fn apply(store: &mut Archive, plan: &Plan, batches: &mut [Batch], liv
             for (word, keep) in bits.iter_mut().zip(touched) { *word &= keep; }
         }
         let path = store.root.join(p.to_string()).join(format!("{col}.str"));
-        let (keep, projection) = matching(page, (&bits, &sparse), &finder, neg, &path, cache, project)?;
+        let masks = Probes { starts: &bits, sparse: &sparse, ends };
+        let (keep, projection) = matching(page, masks, &finder, neg, &path, cache, project)?;
         let hits = select_rows(page, &keep, selected[p].as_deref());
         let projection = if store.constrained {
             projection.map(|page| page.sparse_text(b.len, &hits).unwrap_or(page))
@@ -228,10 +247,22 @@ pub(super) fn matching_ids(buf: &[u8], bounds: &[i32], finder: &Finder<'_>, mut 
     }
 }
 
+struct Probes<'a> {
+    starts: &'a [u64],
+    sparse: &'a [usize],
+    ends: Option<&'a [u64]>,
+}
+
+fn possible_end(dict: &Dictionary, id: usize, ends: Option<&[u64]>) -> bool {
+    let Some(bits) = ends else { return true; };
+    let k = end_block(dict, id);
+    bits[k / 64] & (1 << (k % 64)) != 0
+}
+
 // Read complete dictionary entries within selected blocks. Retain the
 // original IDs so the row vector stays shared. No query-specific selection
 // or text fragments are stored in the archive cache.
-fn matching(page: &Page, (bits, sparse): (&[u64], &[usize]), finder: &Finder<'_>, neg: bool,
+fn matching(page: &Page, probes: Probes<'_>, finder: &Finder<'_>, neg: bool,
     path: &Path, cache: &BlockCache, project: bool) -> io::Result<(Vec<bool>, Option<Page>)> {
     let dict = page.text.as_ref().unwrap();
     let mut keep = vec![false; dict.len()];
@@ -249,16 +280,22 @@ fn matching(page: &Page, (bits, sparse): (&[u64], &[usize]), finder: &Finder<'_>
         let mut buf = Vec::new();
         // With very selective preceding filters, read only the exact
         // spellings they reference. Both paths visit IDs in ascending order.
-        let mut ranges: Vec<_> = sparse.iter().map(|&id| (id, id + 1)).collect();
-        for (word, &mask) in bits.iter().enumerate() {
+        let mut ranges: Vec<_> = probes.sparse.iter().map(|&id| (id, id + 1)).collect();
+        for (word, &mask) in probes.starts.iter().enumerate() {
             let mut remaining = mask;
             while remaining != 0 {
                 let index = 64 * word + remaining.trailing_zeros() as usize;
                 remaining &= remaining - 1;
                 let start = index * UNIT;
                 let lo = starts.partition_point(|&n| (n as usize) + HEADER < start);
-                let hi = starts.partition_point(|&n| (n as usize) + HEADER < start + UNIT);
+                let mut hi = starts.partition_point(|&n| (n as usize) + HEADER < start + UNIT);
                 if lo == hi { continue; }
+                // Only the last entry starting here can reach a later
+                // block. Rejecting it avoids an otherwise unrelated read.
+                if !possible_end(dict, hi - 1, probes.ends) {
+                    hi -= 1;
+                    if lo == hi { continue; }
+                }
                 // Adjacent probes otherwise copy and search each span
                 // separately, often hitting the same compression frame.
                 // Keep each joined buffer bounded even on dense matches.

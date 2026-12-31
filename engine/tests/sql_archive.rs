@@ -1613,3 +1613,66 @@ fn sparse_integer_runs_preserve_row_order_ranges_and_filter_intersections() {
     fs::write(index, broken).unwrap();
     assert!(Archive::open(root, 0).unwrap().query(queries[0]).is_err());
 }
+
+#[test]
+fn substring_endpoints_survive_pruning_of_unrelated_start_blocks() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let part = root.join("0");
+    fs::create_dir(&part).unwrap();
+    fs::write(root.join("columns"), "KrustColumns1 events\n8192\nid long\nlabel text\n").unwrap();
+    vector(&part, "0", Column::Ints((0..8192).collect()));
+    let ids = (0..8192).map(|i| match i {
+        0..256 => 0u8,
+        256..512 => 1,
+        512..768 => 2,
+        _ => 3,
+    }).collect();
+    vector(&part, "1", Column::Bytes(ids));
+    let mut data = vec![b'z'; (1 << 20) - 18];
+    data.extend_from_slice(b"wide-boundary");
+    let end = data.len() as i32;
+    data.extend_from_slice(b"narrow");
+    data.resize((5 << 20) - 16, b'y');
+    let last = data.len() as i32;
+    vector(&part, "1.off", Column::Ints(vec![0, end, end + 6, last, last].into()));
+    vector(&part, "1.str", Column::Bytes(data.into()));
+    let cases = [
+        "SELECT COUNT(*) FROM events WHERE label LIKE '%wide-boundary%'",
+        "SELECT COUNT(*) FROM events WHERE id < 5 AND label LIKE '%wide-boundary%'",
+        "SELECT COUNT(*) FROM events WHERE id < 192 AND label LIKE '%wide-boundary%'",
+        "SELECT SUM(octet_length(label)) FROM events WHERE id < 192 AND label LIKE '%wide-boundary%'",
+        "SELECT COUNT(*) FROM events WHERE id < 300 AND label NOT LIKE '%wide-boundary%'",
+        "SELECT COUNT(*) FROM events WHERE id < 512 AND label LIKE '%narrow%'",
+        "SELECT COUNT(*) FROM events WHERE label LIKE '%arynarr%'",
+        "SELECT COUNT(*) FROM events WHERE id > 8111 AND label LIKE '%end%'",
+    ];
+    let mut normal = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = cases.iter().map(|q| normal.query(q).unwrap()).collect();
+    assert_eq!(expected[2].rows, vec![vec![N(192)]]);
+    assert_eq!(expected[3].rows, vec![vec![decimal(192 * i128::from(end))]]);
+    assert_eq!(expected[6].rows, vec![vec![N(0)]]);
+    Archive::build_index(root).unwrap();
+    let index = root.join("scan/index");
+    let mut bytes = fs::read(&index).unwrap();
+    let col = b"KrustIndex1\n".len() + 1;
+    assert_ne!(bytes[col] & 64, 0);
+    for legacy in [false, true] {
+        if legacy {
+            // Older readers and indexes only require the starting block.
+            bytes[col] &= !64;
+            let size = bytes.len() - 32;
+            let digest = Sha256::new().chain_update(fs::read(root.join("columns")).unwrap())
+                .chain_update(&bytes[b"KrustIndex1\n".len()..size]).finalize();
+            bytes[size..].copy_from_slice(&digest);
+            fs::write(&index, &bytes).unwrap();
+        }
+        for budget in [0, 8 << 20] {
+            let mut db = Archive::open(root, budget).unwrap();
+            for (q, want) in cases.iter().zip(&expected) {
+                assert_eq!(&db.query(q).unwrap(), want, "{q}");
+            }
+        }
+    }
+}

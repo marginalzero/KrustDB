@@ -14,6 +14,7 @@ pub(super) const BLOCKS: u8 = 4;
 pub(super) const SORTED_TEXT: u8 = 8;
 pub(super) const RUNS: u8 = 16;
 pub(super) const CLUSTERED: u8 = 32;
+pub(super) const GRAM_ENDS: u8 = 64;
 
 pub(super) struct Index {
     pub(super) columns: Vec<u8>,
@@ -142,7 +143,7 @@ impl Archive {
                 if distinct * 2 > n || (n >= 32_768 && distinct * 4 > n) { continue; }
             }
             if text && super::grams::build(stage, c, &batches).map_err(|e| e.to_string())? {
-                *entry |= GRAMS;
+                *entry |= GRAMS | GRAM_ENDS;
             }
             let codes = if text {
                 Codes::strings(&batches, c)

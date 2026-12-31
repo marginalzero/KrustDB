@@ -51,6 +51,8 @@ New indexes record whether every local dictionary in a column is strictly sorted
 
 For clustered integer columns that fit in a signed 32-bit value, the index builder can store a lossless run-length encoding. It records each value and the end of its consecutive rows within a partition. The builder skips columns averaging fewer than 32 rows per run. Count filters and byte-key histograms can scan these records directly. Very long runs also let the reader intersect successive predicates using the original row positions. Decoded runs share the input cache budget.
 
+The substring index marks the first and last blocks of any dictionary value that spans multiple blocks. A missing trigram at either end rules out the value before the reader fetches further blocks. Positive candidates still require a comparison with the original bytes. Older indexes retain their original first-block checks.
+
 ## Format and limits
 
 The importer accepts non-null integers fitting a signed 64-bit value and UTF-8 text or binary columns. Supply matching schemas across input files and unique ASCII identifiers, ignoring case. Use a fresh output directory. The format supports up to 4,096 columns and 4,096 nonempty partitions of up to one million rows each.
