@@ -57,6 +57,7 @@ enum Reduction<'a> {
     Count,
     Key,
     ByteKey,
+    RunKey(&'a [i64], i64),
     Sum(Vec<i128>),
     Distinct(&'a Codes, FlatGroupTable<u64>, Vec<u32>),
 }
@@ -189,6 +190,7 @@ fn finish<'a>(plan: &Plan, batches: &'a [Batch], bins: &[Bin], state: &[Reductio
         let cell = match &state[i] {
             Reduction::Count => Cell::Number(i128::from(b.count)),
             Reduction::ByteKey => Cell::Number(id as i128),
+            Reduction::RunKey(keys, delta) => Cell::Number(i128::from(keys[id]) + i128::from(*delta)),
             Reduction::Key => f.input().unwrap().at(batches, b.first),
             Reduction::Sum(sums) if matches!(f, Field::Avg(_)) => {
                 return Metric::Mean(sums[id] as f64 / f64::from(b.count));
@@ -660,44 +662,87 @@ pub(super) fn run_lengths<'a>(
     let limit = |n: usize| n.div_ceil(512).max(4).min(cap);
     let capacity: usize = jobs.iter().map(|j| limit(j.range.len())).sum();
     if !crate::memory::fits_scratch(capacity * 128) { return Ok(None); }
-    store.fetch(batches, &[*key], &parts)?;
-    let ranges = pool::collect_parallel(jobs.len(), |i| {
-        let job = &jobs[i];
-        let page = batches[job.part].page(*key);
-        let mut runs = Vec::<(i64, std::ops::Range<usize>)>::new();
-        let limit = limit(job.range.len());
-        let mut push = |key: i64, start: usize, end: usize| {
-            if let Some((last, span)) = runs.last_mut() && *last == key {
-                span.end = end;
-            } else {
-                if runs.len() == limit { return None; }
-                runs.push((key, start..end));
-            }
-            Some(())
-        };
-        let mut start = job.range.start;
-        while start < job.range.end {
-            let block = start / super::BLOCK_ROWS;
-            let end = ((block + 1) * super::BLOCK_ROWS).min(job.range.end);
-            // An equal block minimum and maximum prove the whole run.
-            if let Some(&(lo, hi)) = page.blocks.get(block) && lo == hi {
-                push(lo, start, end)?;
+    let compressed = store.index.as_ref().is_some_and(|idx| idx.columns[*key] & super::super::index::CLUSTERED != 0);
+    let ranges = if compressed {
+        let input = store.read_runs(*key)?;
+        pool::collect_parallel(jobs.len(), |i| {
+            let job = &jobs[i];
+            let data = input.part(job.part);
+            let mut start = job.range.start;
+            let first = data.partition_point(|run| run.end as usize <= start);
+            let mut runs = Vec::new();
+            for r in &data[first..] {
+                if start == job.range.end { break; }
+                if runs.len() == cap { return None; }
+                let end = (r.end as usize).min(job.range.end);
+                runs.push((i64::from(r.value), start..end));
                 start = end;
-            } else {
-                while start < end {
-                    let key = page.values.get(start);
-                    let first = start;
-                    start += 1;
-                    while start < end && page.values.get(start) == key { start += 1; }
-                    push(key, first, start)?;
+            }
+            Some(runs)
+        })
+    } else {
+        store.fetch(batches, &[*key], &parts)?;
+        pool::collect_parallel(jobs.len(), |i| {
+            let job = &jobs[i];
+            let page = batches[job.part].page(*key);
+            let mut runs = Vec::<(i64, std::ops::Range<usize>)>::new();
+            let limit = limit(job.range.len());
+            let mut push = |key: i64, start: usize, end: usize| {
+                if let Some((last, span)) = runs.last_mut() && *last == key {
+                    span.end = end;
+                } else {
+                    if runs.len() == limit { return None; }
+                    runs.push((key, start..end));
+                }
+                Some(())
+            };
+            let mut start = job.range.start;
+            while start < job.range.end {
+                let block = start / super::BLOCK_ROWS;
+                let end = ((block + 1) * super::BLOCK_ROWS).min(job.range.end);
+                // An equal block minimum and maximum prove the whole run.
+                if let Some(&(lo, hi)) = page.blocks.get(block) && lo == hi {
+                    push(lo, start, end)?;
+                    start = end;
+                } else {
+                    while start < end {
+                        let key = page.values.get(start);
+                        let first = start;
+                        start += 1;
+                        while start < end && page.values.get(start) == key { start += 1; }
+                        push(key, first, start)?;
+                    }
                 }
             }
+            Some(runs)
+        })
+    };
+    let Some(mut ranges) = ranges.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None); };
+    // Removing empty spellings can only decrease a count. Add up all
+    // runs of each key across jobs before discarding any of its rows.
+    let threshold = match plan.having {
+        Some((super::BinaryOp::Gt, n)) => n.saturating_add(1),
+        Some((super::BinaryOp::GtEq | super::BinaryOp::Eq, n)) => n,
+        _ => 0,
+    };
+    let mut parts = parts;
+    // A first ordinary offset scan validates the entire column for
+    // later reads. Preserve that benefit when retention is enabled.
+    if threshold > 1 && (store.index.is_some() || store.validated_text[col] || store.capacity == 0) {
+        let mut upper = crate::fast_hash::FastHashMap::<i64, i64>::default();
+        for (key, range) in ranges.iter().flatten() {
+            *upper.entry(*key).or_default() += range.len() as i64;
         }
-        Some(runs)
-    });
-    let Some(ranges) = ranges.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None); };
+        parts.clear();
+        for (runs, job) in ranges.iter_mut().zip(&jobs) {
+            runs.retain(|(k, _)| upper[k] >= threshold);
+            if !runs.is_empty() && parts.last() != Some(&job.part) { parts.push(job.part); }
+        }
+        if parts.is_empty() { return Ok(Some(Vec::new())); }
+    }
     store.fetch_view(batches, &[col], &parts, true)?;
     let summaries = pool::collect_parallel(jobs.len(), |i| {
+        if ranges[i].is_empty() { return Vec::new(); }
         let p = jobs[i].part;
         let page = batches[p].page(col);
         let off = &page.text.as_ref().unwrap().offsets[..];
@@ -732,12 +777,14 @@ pub(super) fn run_lengths<'a>(
         }).collect::<Vec<_>>()
     });
     let mut ids = FlatGroupTable::with_capacity(256);
+    let mut keys = Vec::new();
     let mut bins = Vec::new();
     let mut sums = Vec::new();
     for (key, bin, sum) in summaries.into_iter().flatten() {
         if bin.count == 0 { continue; }
         let (id, fresh) = ids.insert_or_get(key as u64);
         if fresh {
+            keys.push(key);
             bins.push(Bin::default());
             sums.push(0i128);
         }
@@ -746,6 +793,7 @@ pub(super) fn run_lengths<'a>(
     }
     let state: Vec<_> = plan.fields.iter().map(|f| match f {
         Field::Count => Reduction::Count,
+        Field::Key(Scalar::Number(_, delta)) => Reduction::RunKey(&keys, *delta),
         Field::Key(_) => Reduction::Key,
         _ => Reduction::Sum(std::mem::take(&mut sums)),
     }).collect();

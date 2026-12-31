@@ -1525,6 +1525,15 @@ fn count_only(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
         let chunks = runs.chunks(&scan);
         pool::collect_parallel(chunks.len(), |i| {
             let (_, mut start, data) = chunks[i];
+            if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && let Ok(value) = i32::try_from(*v) {
+                // Adjacent exclusive ends give independent lengths. Keep
+                // the comparison fixed so the dense loop can vectorize.
+                let mut hits = if data[0].value == value { data[0].end - start } else { 0 };
+                for pair in data.windows(2) {
+                    hits += if pair[1].value == value { pair[1].end - pair[0].end } else { 0 };
+                }
+                return (if *op == BinaryOp::Eq { hits } else { data.last().unwrap().end - start - hits }) as usize;
+            }
             let mut n = 0;
             for r in data {
                 if compare(*op, i64::from(r.value), *v) { n += r.end - start; }

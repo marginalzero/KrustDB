@@ -1797,3 +1797,52 @@ fn distinct_counts_require_a_fully_used_domain_and_the_complete_input() {
         }
     }
 }
+
+#[test]
+fn length_ranking_combines_run_bounds_before_pruning_and_checks_nonempty_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 logs\n36000 36000 36000\nsite long\nurl text\n").unwrap();
+    for p in 0..3 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let site = if p == 1 { 8 } else { -10 };
+        vector(&path, "0", Column::Ints(vec![site; 36_000].into()));
+        vector(&path, "1", Column::Bytes((0..36_000).map(|i| if i < 4500 { 0 } else { 1u8 }).collect()));
+        vector(&path, "1.off", Column::Ints(vec![0, 0, 2].into()));
+        vector(&path, "1.str", Column::Bytes("é".as_bytes().to_vec().into()));
+    }
+    let q = "SELECT site+2,COUNT(*),SUM(octet_length(url)) FROM logs WHERE url <> '' GROUP BY site+2 HAVING COUNT(*)";
+    let good = vec![vec![N(-8), N(63_000), decimal(126_000)]];
+    let mut normal = Archive::open(root, 0).unwrap();
+    assert_eq!(normal.query(&format!("{q} >= 63000")).unwrap().rows, good);
+    Archive::build_index(root).unwrap();
+    assert!(root.join("scan/0.runs").exists());
+    // Neither qualifying run reaches the threshold by itself. The
+    // middle partition's distinct group cannot qualify even unfiltered.
+    fs::remove_file(root.join("1/1.off")).unwrap();
+    let mut indexed = Archive::open(root, 0).unwrap();
+    for having in [">= 63000", "= 63000", "> 62000"] {
+        assert_eq!(indexed.query(&format!("{q} {having}")).unwrap().rows, good);
+    }
+    assert!(indexed.query(&format!("{q} > 63000")).unwrap().rows.is_empty());
+    assert!(indexed.query(&format!("{q} > 999999")).unwrap().rows.is_empty());
+}
+
+#[test]
+fn unsorted_text_cutoff_recovers_ties_on_more_ids_than_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 t\n11\nid long\nword text\n").unwrap();
+    let p = root.join("0");
+    fs::create_dir(&p).unwrap();
+    vector(&p, "0", Column::Ints((0..11).collect()));
+    vector(&p, "1", Column::Bytes(vec![7, 6, 4, 3, 1, 0, 8, 2, 5, 9, 10].into()));
+    vector(&p, "1.off", Column::Ints((0..=11).collect()));
+    vector(&p, "1.str", Column::Bytes(b"zaxaaBaazzz".to_vec().into()));
+    let mut db = Archive::open(root, 4096).unwrap();
+    let result = db.query("SELECT id,word FROM t WHERE word <> 'B' ORDER BY word LIMIT 2 OFFSET 1").unwrap();
+    assert_eq!(result.rows, vec![vec![N(1), text("a")], vec![N(2), text("a")]]);
+    let result = db.query("SELECT id,word FROM t ORDER BY word DESC LIMIT 2").unwrap();
+    assert_eq!(result.rows, vec![vec![N(5), text("z")], vec![N(6), text("z")]]);
+}

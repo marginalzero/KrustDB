@@ -278,10 +278,14 @@ fn text(
         (bytes == value) != *neg
     });
     let cmp = |a: &&[u8], b: &&[u8]| if desc { b.cmp(a) } else { a.cmp(b) };
+    // One extra entry distinguishes a complete set of candidate IDs
+    // from a cutoff that may have excluded duplicate spellings.
+    let limit = cap + 1;
+    let by_value = |a: &(usize, &[u8]), b: &(usize, &[u8])| cmp(&a.1, &b.1);
     let partial = pool::collect_parallel(parts.len(), |part| {
         let p = parts[part];
         let dict = batches[p].page(col).text.as_ref().unwrap();
-        let mut candidates = Vec::with_capacity(cap * 2);
+        let mut candidates = Vec::with_capacity(limit * 2);
         let mut worst = None;
         let mut bounds = (i64::MAX, i64::MIN);
         for id in 0..dict.len() {
@@ -295,31 +299,43 @@ fn text(
             }
             if worst.is_some_and(|w| if desc { (key, s) <= w } else { (key, s) >= w }) { continue; }
             if !keep(s) { continue; }
-            candidates.push(s);
-            if candidates.len() == cap * 2 {
-                let w = *candidates.select_nth_unstable_by(cap - 1, cmp).1;
+            candidates.push((id, s));
+            if candidates.len() == limit * 2 {
+                let w = candidates.select_nth_unstable_by(limit - 1, by_value).1.1;
                 worst = Some((text_prefix(w), w));
-                candidates.truncate(cap);
+                candidates.truncate(limit);
             }
         }
-        take_best(&mut candidates, cap, cmp);
+        take_best(&mut candidates, limit, by_value);
         (candidates, bounds)
     });
     store.remember_ranges(col, parts, partial.iter().map(|p| p.1));
-    let mut all: Vec<_> = partial.iter().flat_map(|p| &p.0).copied().collect();
+    let mut all: Vec<_> = partial.iter().flat_map(|p| &p.0).map(|&(_, s)| s).collect();
     if all.is_empty() { return Some(Vec::new()); }
     let k = cap.min(all.len()) - 1;
     let cutoff = *all.select_nth_unstable_by(k, cmp).1;
     let better = |&a: &Row, &b: &Row| row_order(plan, batches, a, b);
     let winners = pool::collect_parallel(parts.len(), |part| {
-        if partial[part].0.iter().all(|s| cmp(s, &cutoff).is_gt()) { return Vec::new(); }
+        let candidates = &partial[part].0;
+        let eligible = |s: &&[u8]| !cmp(s, &cutoff).is_gt();
+        let hits = candidates.iter().filter(|(_, s)| eligible(s)).count();
+        if hits == 0 { return Vec::new(); }
         let p = parts[part];
         let page = batches[p].page(col);
         let dict = page.text.as_ref().unwrap();
-        let flags: Vec<_> = (0..dict.len()).map(|i| {
-            let s = dict.get(i);
-            !cmp(&s, &cutoff).is_gt() && keep(s)
-        }).collect();
+        let mut flags = vec![false; dict.len()];
+        if hits == limit {
+            // A spelling tied at the boundary could occur under more
+            // than one ID. Recheck all IDs to preserve source-row order.
+            for (id, marked) in flags.iter_mut().enumerate() {
+                let s = dict.get(id);
+                *marked = eligible(&s) && keep(s);
+            }
+        } else {
+            for &(id, s) in candidates {
+                if eligible(&s) { flags[id] = true; }
+            }
+        }
         let mut best = Vec::with_capacity(cap * 2);
         let mut worst = None;
         let mut push = |i: usize| {
