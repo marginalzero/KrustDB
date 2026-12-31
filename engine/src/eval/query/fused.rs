@@ -1108,9 +1108,16 @@ impl Database {
 
         // Parse every output aggregate expression.
         let mut specs = Vec::with_capacity(plan.columns.len());
+        let mut average = None;
         for (_, node) in &plan.columns {
-            let spec = self.parse_fused_agg(session, node, &schema, &find_col)?;
-            specs.push(spec);
+            if let Some(spec) = self.parse_fused_agg(session, node, &schema, &find_col) {
+                specs.push(spec);
+            } else if plan.columns.len() == 1 && table.row_count() >= 16_384 {
+                let resolve = |f: &Node| self.resolve_unshadowed_builtin(session, f, &schema);
+                average = Some(super::arithmetic::plan(node, resolve, find_col)?);
+            } else {
+                return None;
+            }
         }
 
         let total_rows = table.row_count();
@@ -1129,8 +1136,12 @@ impl Database {
         order_active_preds(&mut active_preds);
 
         let threads = pool::query_threads(self.worker_limit);
-        let (partials, _) = eval_fused_partials(&active_preds, &specs, range, threads);
-        let values: Vec<Value> = partials.into_iter().map(Partial::finish).collect();
+        let values: Vec<Value> = if let Some(expr) = average {
+            vec![super::arithmetic::execute(expr, &active_preds, range, threads)?]
+        } else {
+            let (partials, _) = eval_fused_partials(&active_preds, &specs, range, threads);
+            partials.into_iter().map(Partial::finish).collect()
+        };
 
         let evaluated: Vec<(Option<String>, Value)> = plan
             .columns

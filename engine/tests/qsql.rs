@@ -45,6 +45,26 @@ fn err_kind(db: &mut Database, s: &mut Session, src: &str) -> ErrorKind {
 }
 
 #[test]
+fn computed_means_preserve_integer_arithmetic_and_filtered_float_order() {
+    let (mut db, mut s) = fresh();
+    eval(&mut db, &mut s, "n:til 262147;a:3+n mod 51;b:1+n mod 13;c:9089123456789+n mod 804;d:4+n mod 19");
+    eval(&mut db, &mut s, "b[where 0=n mod 97]:0N;g:(`a`b`a`c)n mod 4;t:([]g:g;a:a;b:b;c:c;d:d)");
+    for expr in ["c*d", "a-b", "(a*b)+c*d", "c%a", "((a*b)+c*d)%b+d"] {
+        same(&mut db, &mut s, &format!("exec avg {expr} from t"), &format!("avg {expr}"));
+        // Compare to materialized columns so the reference shares no
+        // expression kernel or predicate evaluation with the aggregate.
+        eval(&mut db, &mut s, &format!("v:{expr}"));
+        same(&mut db, &mut s, &format!("exec avg {expr} from t where g=`a"), "avg v where g=`a");
+        same(&mut db, &mut s, &format!("exec avg {expr} from t where a>8,d<17"), "avg v where (a>8)&d<17");
+    }
+    eval(&mut db, &mut s, "a:(0N 0W -0W 0 1 3 -3 9223372036854775806)n mod 8;t:([]a:a;b:b;c:c)");
+    for expr in ["a*b", "(a+b)%c", "c%a", "a-a"] {
+        same(&mut db, &mut s, &format!("exec avg {expr} from t"), &format!("avg {expr}"));
+    }
+    same(&mut db, &mut s, "select z:avg a*b from t where b>900", "([]z:enlist 0n)");
+}
+
+#[test]
 fn grouping_filters_shapes_and_functional_equivalence() {
     let (mut db, mut s) = fresh();
     eval(&mut db, &mut s, "trade:([]sym:`B`A`A;px:20 10 30;qty:3 2 4)");

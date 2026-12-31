@@ -1,6 +1,7 @@
 //! Unified qSQL planner and executor: `select`, `exec`, `update`, `delete`,
 //! functional `?[t;c;b;a;n;g]` and `![t;c;b;a]`, grouped four-part aggregates,
 //! `fby`, and splayed `update`.
+mod arithmetic;
 mod compact;
 mod page;
 mod topk;
