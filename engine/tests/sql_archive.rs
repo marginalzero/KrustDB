@@ -432,6 +432,33 @@ fn ordinary_length_scans_validate_strings_before_reusing_offsets() {
 }
 
 #[test]
+fn large_dictionaries_validate_multibyte_sequences_across_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 logs\n3\nlabel text\n").unwrap();
+    let part = root.join("0");
+    fs::create_dir(&part).unwrap();
+    vector(&part, "0", Column::Bytes(vec![0, 1, 2].into()));
+    let query = || Archive::open(root, 4096).unwrap().query("SELECT SUM(OCTET_LENGTH(label)) FROM logs");
+    for at in [31, 63, 127, 255, 1023] {
+        let mut bytes = "a".repeat(at).into_bytes();
+        bytes.extend_from_slice("🦀é".as_bytes());
+        bytes.extend_from_slice(&[b'z'; 73]);
+        let len = bytes.len() as i32;
+        vector(&part, "0.str", Column::Bytes(bytes.clone().into()));
+        vector(&part, "0.off", Column::Ints(vec![0, at as i32, at as i32 + 4, len].into()));
+        assert_eq!(query().unwrap().rows, vec![vec![decimal(i128::from(len))]]);
+
+        vector(&part, "0.off", Column::Ints(vec![0, at as i32, at as i32 + 3, len].into()));
+        assert!(query().is_err());
+        vector(&part, "0.off", Column::Ints(vec![0, at as i32, at as i32 + 4, len].into()));
+        bytes[at + 1] = b'z';
+        vector(&part, "0.str", Column::Bytes(bytes.into()));
+        assert!(query().is_err());
+    }
+}
+
+#[test]
 fn clustered_lengths_filter_each_empty_spelling_and_merge_repeated_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

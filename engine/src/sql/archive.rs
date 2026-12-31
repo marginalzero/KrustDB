@@ -199,7 +199,10 @@ impl Page {
                     let Column::Bytes(data) = vector(&data_path)? else { return Err("invalid dictionary bytes".into()); };
                     data
                 };
-                let utf8 = std::str::from_utf8(&bytes).map_err(|_| "invalid dictionary UTF-8")?;
+                // Check the contiguous payload in bulk. An individually
+                // valid byte stream may still split a character at a
+                // spelling boundary, so keep the offset check below.
+                let utf8 = simdutf8::basic::from_utf8(&bytes).map_err(|_| "invalid dictionary UTF-8")?;
                 if offsets.last().copied().unwrap() as usize != bytes.len()
                     || !offsets.iter().all(|&i| utf8.is_char_boundary(i as usize))
                 {
