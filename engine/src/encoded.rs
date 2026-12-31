@@ -737,16 +737,32 @@ impl LogicalContents {
     /// logical blocks coincide, decode directly into the cache payload.
     /// Other block sizes use the normal range visitor.
     #[cfg(feature = "sql")]
-    pub(crate) fn read_unit(&self, fs: &mut dyn FileSystem, fd: Fd, path: &Path, index: usize, unit: usize) -> io::Result<Vec<u8>> {
+    pub(crate) fn read_unit(
+        &self, fs: &mut dyn FileSystem, fd: Fd, path: &Path, index: usize, unit: usize,
+        recent: &mut Option<(usize, Vec<u8>)>,
+    ) -> io::Result<Vec<u8>> {
         let at = index.checked_mul(unit).ok_or_else(|| defect(Defect::Truncated))? as u64;
         if at >= self.len { return Ok(Vec::new()); }
         let len = (self.len - at).min(unit as u64) as usize;
         let Some(dir) = &self.directory else { return read_exact_at(fs, fd, at, len); };
-        if dir.options.block_size() == unit {
-            let block = dir.blocks[index];
-            let bytes = read_exact_at(fs, fd, block.offset, block.len as usize)?;
-            if block.codec == Codec::Raw && !block.encrypted && bytes.len() == len { return Ok(bytes); }
-            return dir.decode(index, &bytes);
+        let size = dir.options.block_size();
+        if size.is_multiple_of(unit) {
+            let i = at as usize / size;
+            if size == unit || recent.as_ref().is_none_or(|(previous, _)| *previous != i) {
+                let block = dir.blocks[i];
+                let bytes = read_exact_at(fs, fd, block.offset, block.len as usize)?;
+                let plain = if block.codec == Codec::Raw && !block.encrypted && bytes.len() == dir.expected(i) {
+                    bytes
+                } else {
+                    dir.decode(i, &bytes)?
+                };
+                if size == unit { return Ok(plain); }
+                // A larger physical frame may cover both the header and
+                // several points. Hold just the last frame for this reader.
+                *recent = Some((i, plain));
+            }
+            let offset = at as usize % size;
+            return Ok(recent.as_ref().unwrap().1[offset..offset + len].to_vec());
         }
         let mut bytes = Vec::with_capacity(len);
         self.visit(&BlockCache::new(0), fs, fd, path, at, Some(len as u64),

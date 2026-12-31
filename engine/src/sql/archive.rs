@@ -7,7 +7,7 @@ mod index;
 mod plan;
 mod simd;
 
-use crate::{Column, Items, Value, pool, storage};
+use crate::{Column, Items, Value, encoded::BlockCache, pool, storage};
 use super::SqlResult;
 use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::Arc};
 
@@ -21,6 +21,8 @@ pub struct Archive {
     columns: Vec<(String, bool)>,
     rows: Vec<usize>,
     index: Option<index::Index>,
+    blocks: BlockCache,
+    block_budget: usize,
     pages: HashMap<(usize, usize), (Arc<Page>, u64)>,
     codes: HashMap<usize, (Arc<codes::Codes>, u64)>,
     tick: u64,
@@ -201,10 +203,11 @@ impl Archive {
         if columns.is_empty() || columns.len() > 4096 {
             return Err("expected 1 to 4096 columns".into());
         }
-        let index = index::Index::open(root, &manifest, columns.len(), rows.len(), cache_bytes)?;
-        let block_budget = index.as_ref().map_or(0, |i| i.block_budget);
+        let index = index::Index::open(root, &manifest, columns.len(), rows.len())?;
+        let block_budget = if index.is_some() { (cache_bytes / 5).min(256 << 20) } else { 0 };
         Ok(Self {
             root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
+            blocks: BlockCache::new(block_budget), block_budget,
             capacity: cache_bytes - block_budget, used: 0, tick: 0,
         })
     }
@@ -220,16 +223,21 @@ impl Archive {
     // on older archives. Let those blocks borrow space from the page cache
     // only while that access pattern is active. The total stays fixed.
     fn balance_cache(&mut self, plan: &plan::Plan) {
-        let Some(index) = &self.index else { return; };
-        let total = self.capacity + index.block_budget;
+        let total = self.capacity + self.block_budget;
         let probe = plan.filters.iter().any(|(c, t)| {
             matches!(t, plan::Test::Contains(s, false) if s.len() >= 3) && grams::eligible(self, plan, *c)
         });
-        let budget = if probe { total - total / 3 } else { (total / 5).min(256 << 20) };
-        if budget == index.block_budget { return; }
-        let index = self.index.as_mut().unwrap();
-        index.blocks.resize(budget);
-        index.block_budget = budget;
+        let budget = if self.index.is_none() {
+            if !plan.aggregate && plan.take <= 32 { (total / 4).min(256 << 20) } else { 0 }
+        } else if probe {
+            total - total / 3
+        } else {
+            (total / 5).min(256 << 20)
+        };
+        if budget == self.block_budget { return; }
+        if self.block_budget == 0 { self.blocks = BlockCache::new(budget); }
+        else { self.blocks.resize(budget); }
+        self.block_budget = budget;
         self.capacity = total - budget;
         self.reserve(0);
     }
@@ -238,14 +246,12 @@ impl Archive {
     pub fn clear(&mut self) {
         self.pages.clear();
         self.codes.clear();
-        if let Some(index) = &mut self.index {
-            index.blocks = crate::encoded::BlockCache::new(index.block_budget);
-        }
+        self.blocks = BlockCache::new(self.block_budget);
         self.used = 0;
     }
 
     pub fn cached_bytes(&self) -> usize {
-        self.used + self.index.as_ref().map_or(0, |i| i.blocks.cached_bytes())
+        self.used + self.blocks.cached_bytes()
     }
 
     fn batches(&self) -> Vec<Batch> {

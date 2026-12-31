@@ -117,6 +117,18 @@ fn wide_projections_restore_rank_order_across_files_and_compression_blocks() {
     ];
     let mut plain = Archive::open(root, 0).unwrap();
     let expected: Vec<_> = queries.iter().map(|q| plain.query(q).unwrap()).collect();
+    let all = plain.query("SELECT * FROM items ORDER BY id DESC").unwrap();
+    assert_eq!(expected[0].rows, all.rows[1..7]);
+    assert_eq!(expected[1].rows, vec![vec![text(""), N(6), N(9)]]);
+    for budget in [0, 1024, 1 << 20] {
+        let mut raw = Archive::open(root, budget).unwrap();
+        for query in [&queries[0], &queries[1], &queries[0]] {
+            assert_eq!(raw.query(query).unwrap(), plain.query(query).unwrap());
+            assert!(raw.cached_bytes() <= budget);
+        }
+        raw.clear();
+        assert_eq!(raw.cached_bytes(), 0);
+    }
     Archive::build_index(root).unwrap();
     for capacity in [0, 1024, 1 << 20] {
         let mut db = Archive::open(root, capacity).unwrap();
@@ -196,6 +208,11 @@ fn rejects_unsupported_queries_and_malformed_dictionaries() {
     vector(&a, "1.off", Column::Ints(vec![0, 3, 5, 5, 8].into()));
     vector(&a, "1", Column::Shorts(vec![0, -1, 2, 1, 3].into()));
     assert!(db.query("SELECT label FROM sales").unwrap_err().contains("dictionary"));
+    vector(&a, "0", Column::Bytes(vec![1, 2].into()));
+    let mut db = Archive::open(dir.path(), 1 << 20).unwrap();
+    for _ in 0..2 {
+        assert!(db.query("SELECT id FROM sales LIMIT 1").is_err());
+    }
     for manifest in ["", "KrustColumns1 sales\n0\ny long", "KrustColumns1 sales\n1\nx long\nX text",
                      "KrustColumns1 sales\n1\n../file long", "KrustColumns1 sales\n1\nx bool"] {
         fs::write(dir.path().join("columns"), manifest).unwrap();

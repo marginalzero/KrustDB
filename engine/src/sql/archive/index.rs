@@ -3,7 +3,7 @@
 //! values exactly, but have no ordering meaning and contain no aggregates.
 
 use super::{Archive, Batch, Numbers, Result, BLOCK_ROWS, codes::Codes, plan::{Field, Plan, Scalar, Test}};
-use crate::{encoded::BlockCache, fs::{FileSystem, OpenMode, RealFs}, pool};
+use crate::{fs::{FileSystem, OpenMode, RealFs}, pool};
 use sha2::{Digest, Sha256};
 use std::{fs, io::{self, Write}, path::Path, sync::Arc};
 
@@ -16,12 +16,10 @@ pub(super) const SORTED_TEXT: u8 = 8;
 pub(super) struct Index {
     pub(super) columns: Vec<u8>,
     pub(super) ranges: Vec<Vec<(i64, i64)>>,
-    pub(super) blocks: BlockCache,
-    pub(super) block_budget: usize,
 }
 
 impl Index {
-    pub(super) fn open(root: &Path, manifest: &str, n: usize, parts: usize, budget: usize) -> Result<Option<Self>> {
+    pub(super) fn open(root: &Path, manifest: &str, n: usize, parts: usize) -> Result<Option<Self>> {
         let data = match fs::read(root.join("scan/index")) {
             Ok(data) => data,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -41,8 +39,7 @@ impl Index {
                 i64::from_le_bytes(r[8..].try_into().unwrap()),
             )).collect()
         }).collect();
-        let block_budget = (budget / 5).min(256 << 20);
-        Ok(Some(Self { columns, ranges, block_budget, blocks: BlockCache::new(block_budget) }))
+        Ok(Some(Self { columns, ranges }))
     }
 }
 

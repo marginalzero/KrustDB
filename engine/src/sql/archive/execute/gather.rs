@@ -14,12 +14,14 @@ struct Vector<'a> {
     unit: usize,
     source: Option<(RealFs, Fd, LogicalContents)>,
     last: Option<(usize, Arc<[u8]>)>,
+    frame: Option<(usize, Vec<u8>)>,
+    rows: Option<usize>,
 }
 
 impl<'a> Vector<'a> {
     fn new(cache: &'a BlockCache, path: PathBuf) -> Self {
         let unit = if path.extension().is_some_and(|ext| ext == "str") { 1 << 14 } else { 1 << 16 };
-        Self { cache, path, unit, source: None, last: None }
+        Self { cache, path, unit, source: None, last: None, frame: None, rows: None }
     }
 
     fn block(&mut self, block: usize) -> Result<&[u8]> {
@@ -36,7 +38,14 @@ impl<'a> Vector<'a> {
                     self.source = Some((fs, fd, view));
                 }
                 let (fs, fd, view) = self.source.as_mut().unwrap();
-                view.read_unit(fs, *fd, &self.path, block, self.unit)
+                let bytes = view.read_unit(fs, *fd, &self.path, block, self.unit, &mut self.frame)?;
+                if block == 0 && let Some(rows) = self.rows
+                    && let [0xfe, 0x20, tag @ 4..=7, 0, ..] = bytes[..]
+                    && view.len != (16 + (rows << (tag - 4))) as u64
+                {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid physical row count"));
+                }
+                Ok(bytes)
             }).map_err(|e| format!("{}: {e}", self.path.display()))?;
             self.last = Some((block, bytes));
         }
@@ -81,9 +90,10 @@ fn number(cell: &[u8]) -> i64 {
 
 impl Archive {
     pub(super) fn leading_block(&self, row: Row, col: usize) -> Result<Option<Vec<i64>>> {
-        let cache = &self.index.as_ref().unwrap().blocks;
+        let cache = &self.blocks;
         let path = self.root.join(row.part().to_string()).join(col.to_string());
         let mut vector = Vector::new(cache, path);
+        vector.rows = Some(self.rows[row.part()]);
         let Some(w) = vector.width()? else { return Ok(None); };
         let n = super::BLOCK_ROWS.min(self.rows[row.part()] - row.offset());
         let bytes = vector.read(16 + row.offset() * w, n * w)?;
@@ -93,7 +103,7 @@ impl Archive {
     // The code and offsets are already resident. Keep a query-local
     // projection of the chosen sorted IDs, with an empty span elsewhere.
     pub(super) fn project_dictionary(&self, p: usize, c: usize, page: &Page, ids: &[usize]) -> Result<Page> {
-        let cache = &self.index.as_ref().unwrap().blocks;
+        let cache = &self.blocks;
         let path = self.root.join(p.to_string()).join(c.to_string());
         let mut data = Vector::new(cache, path.with_extension("str"));
         if data.width()? != Some(1) { return Page::load(&path, self.rows[p], true, false); }
@@ -116,8 +126,9 @@ impl Archive {
     fn project(&self, p: usize, c: usize, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) -> Result<()> {
         let text = self.columns[c].1;
         let path = self.root.join(p.to_string()).join(c.to_string());
-        let cache = &self.index.as_ref().expect("indexed projection").blocks;
+        let cache = &self.blocks;
         let mut values = Vector::new(cache, path);
+        values.rows = Some(self.rows[p]);
         let mut dict = text.then(|| (
             Vector::new(cache, values.path.with_extension("off")),
             Vector::new(cache, values.path.with_extension("str")),

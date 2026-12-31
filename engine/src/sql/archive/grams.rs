@@ -128,7 +128,7 @@ pub(super) fn apply(store: &mut Archive, plan: &Plan, batches: &mut [Batch], liv
         Some(bits)
     };
     store.fetch_view(batches, &[col], live, true)?;
-    let cache = &store.index.as_ref().unwrap().blocks;
+    let cache = &store.blocks;
     let finder = Finder::new(needle);
     let mut inputs = Vec::new();
     for x in plan.fields.iter().filter_map(Field::input) { x.inputs(&mut inputs); }
@@ -164,29 +164,7 @@ pub(super) fn apply(store: &mut Archive, plan: &Plan, batches: &mut [Batch], liv
         }
         let path = store.root.join(p.to_string()).join(format!("{col}.str"));
         let (keep, projection) = matching(page, (&bits, &sparse), &finder, neg, &path, cache, project)?;
-        let selected = selected[p].as_deref();
-        macro_rules! scan {
-            ($ids:expr) => {{
-                let ids = &$ids[..];
-                let mut hits = Vec::new();
-                if let Some(rows) = selected {
-                    for &i in rows {
-                        if keep[ids[i as usize] as usize] { hits.push(i); }
-                    }
-                } else {
-                    for (i, &id) in ids.iter().enumerate() {
-                        if keep[id as usize] { hits.push(i as u32); }
-                    }
-                }
-                hits
-            }};
-        }
-        let hits = match &page.values {
-            Numbers::Byte(ids) => scan!(ids),
-            Numbers::Short(ids) => scan!(ids),
-            Numbers::Int(ids) => scan!(ids),
-            Numbers::Long(ids) => scan!(ids),
-        };
+        let hits = select_rows(page, &keep, selected[p].as_deref());
         Ok((hits, projection))
     });
     for (&p, result) in live.iter().zip(output) {
@@ -196,6 +174,55 @@ pub(super) fn apply(store: &mut Archive, plan: &Plan, batches: &mut [Batch], liv
     }
     live.retain(|&p| !selected[p].as_ref().unwrap().is_empty());
     Ok(())
+}
+
+pub(super) fn select_rows(page: &Page, keep: &[bool], selected: Option<&[u32]>) -> Vec<u32> {
+    macro_rules! scan {
+        ($ids:expr) => {{
+            let ids = &$ids[..];
+            let mut hits = Vec::new();
+            if let Some(rows) = selected {
+                for &i in rows {
+                    if keep[ids[i as usize] as usize] { hits.push(i); }
+                }
+            } else {
+                for (i, &id) in ids.iter().enumerate() {
+                    if keep[id as usize] { hits.push(i as u32); }
+                }
+            }
+            hits
+        }};
+    }
+    match &page.values {
+        Numbers::Byte(ids) => scan!(ids),
+        Numbers::Short(ids) => scan!(ids),
+        Numbers::Int(ids) => scan!(ids),
+        Numbers::Long(ids) => scan!(ids),
+    }
+}
+
+pub(super) fn matching_ids(buf: &[u8], bounds: &[i32], finder: &Finder<'_>, mut accept: impl FnMut(usize)) {
+    // Search the contiguous bytes once. Locate the spelling
+    // containing the start of each hit and reject matches
+    // crossing its end. Resume exactly at that end so even a
+    // rejected match cannot hide an overlapping valid one.
+    if finder.needle().is_empty() {
+        for i in 0..bounds.len() - 1 { accept(i); }
+        return;
+    }
+    let base = bounds[0] as usize;
+    let mut cursor = 0;
+    let mut i = 0;
+    while let Some(pos) = finder.find(&buf[cursor..]) {
+        let at = cursor + pos;
+        if bounds[i + 1] as usize <= base + at {
+            i += bounds[i + 1..].partition_point(|&v| v as usize <= base + at);
+        }
+        cursor = bounds[i + 1] as usize - base;
+        if at + finder.needle().len() <= cursor { accept(i); }
+        if cursor == buf.len() { break; }
+        i += 1;
+    }
 }
 
 // Read complete dictionary entries within selected blocks. Retain the
@@ -259,22 +286,7 @@ fn matching(page: &Page, (bits, sparse): (&[u64], &[usize]), finder: &Finder<'_>
                     if finder.find(s).is_none() { accept(i); }
                 }
             } else {
-                // Search the contiguous bytes once. Locate the spelling
-                // containing the start of each hit and reject matches
-                // crossing its end. Resume exactly at that end so even a
-                // rejected match cannot hide an overlapping valid one.
-                let mut cursor = 0;
-                let mut i = 0;
-                while let Some(pos) = finder.find(&buf[cursor..]) {
-                    let at = cursor + pos;
-                    if bounds[i + 1] as usize <= base + at {
-                        i += bounds[i + 1..].partition_point(|&v| v as usize <= base + at);
-                    }
-                    cursor = bounds[i + 1] as usize - base;
-                    if at + finder.needle().len() <= cursor { accept(i); }
-                    if cursor == buf.len() { break; }
-                    i += 1;
-                }
+                matching_ids(&buf, bounds, finder, accept);
             }
         }
         Ok(())

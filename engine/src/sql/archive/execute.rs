@@ -247,14 +247,19 @@ fn select(page: &Page, len: usize, rows: Option<Vec<u32>>, test: &Test) -> Vec<u
         Test::Contains(value, neg) => {
             let finder = memchr::memmem::Finder::new(value);
             let dict = page.text.as_ref().unwrap();
-            if rows.as_ref().is_some_and(|r| r.len() < dict.len() / 2) {
+            if rows.as_ref().is_some_and(|r| r.len() < dict.len() / 32) {
                 return filter(len, rows, |i| finder.find(page.string(i)).is_some() != *neg);
             }
-            let chunks = pool::map_chunks(dict.len(), 128, 4096, pool::query_threads(0), |range| {
-                range.map(|id| finder.find(dict.get(id)).is_some() != *neg).collect::<Vec<_>>()
+            let bytes = dict.bytes.as_deref().unwrap();
+            let mut chunks = pool::map_chunks(dict.len(), 128, 4096, pool::query_threads(0), |range| {
+                let mut flags = vec![*neg; range.len()];
+                let bounds = &dict.offsets[range.start..=range.end];
+                let span = bounds[0] as usize..bounds[range.len()] as usize;
+                super::grams::matching_ids(&bytes[span], bounds, &finder, |i| flags[i] = !*neg);
+                flags
             });
-            let flags = chunks.concat();
-            filter(len, rows, |i| flags[xs.get(i) as usize])
+            let flags = if chunks.len() == 1 { chunks.pop().unwrap() } else { chunks.concat() };
+            super::grams::select_rows(page, &flags, rows.as_deref())
         }
     }
 }
@@ -545,7 +550,7 @@ fn best_rows(plan: &Plan, batches: &[Batch], jobs: &[Work]) -> Vec<Row> {
 fn materialize(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut best: Vec<Row>) -> Result<Vec<Vec<SqlValue>>> {
     best.drain(..plan.skip.min(best.len()));
     let visible = &plan.fields[..plan.metadata.len()];
-    if store.index.is_some() && best.len() <= 32
+    if (store.index.is_some() || plan.take <= 32) && best.len() <= 32
         && visible.iter().all(|f| matches!(f, Field::Key(Scalar::Number(_, 0) | Scalar::Text(_))))
     {
         if visible.len() >= best.len().min(pool::query_threads(0)).max(2) {
