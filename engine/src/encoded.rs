@@ -499,9 +499,34 @@ impl Directory {
             output.clear();
             if output.try_reserve_exact(n).is_err() { return Ok(false); }
         }
-        output.resize(n, 0);
         let size = self.options.block_size();
         let workers = crate::pool::query_threads(0).min(n.div_ceil(512 * 1024));
+        // Column scans often run inside the pool already. A serial decode
+        // needs one context and no task slots. The Zstandard writer only
+        // exposes initialized bytes, so there is no need to zero the entire
+        // column before overwriting it. Verify each block before advancing.
+        if self.options.codec == Codec::Zstd && (workers == 1 || self.blocks.len() == 1 || !crate::pool::can_split()) {
+            let mut decoder = zstd::bulk::Decompressor::new().map_err(|_| defect(Defect::Block))?;
+            output.clear();
+            for (i, block) in self.blocks.iter().enumerate() {
+                let expected = self.expected(i);
+                let at = block.offset as usize;
+                let src = &bytes[at..at + block.len as usize];
+                if block.codec == Codec::Raw {
+                    if src.len() != expected { return Err(defect(Defect::Block)); }
+                    output.extend_from_slice(src);
+                } else {
+                    let pos = output.len() as u64;
+                    let mut dst = io::Cursor::new(&mut *output);
+                    dst.set_position(pos);
+                    let got = decoder.decompress_to_buffer(src, &mut dst).map_err(|_| defect(Defect::Block))?;
+                    if got != expected { return Err(defect(Defect::Block)); }
+                }
+            }
+            debug_assert_eq!(output.len(), n);
+            return Ok(true);
+        }
+        output.resize(n, 0);
         let step = self.blocks.len().div_ceil(workers);
         // The pool accepts a shared closure. One uncontended lock per task
         // gives it an exclusive slice without raw pointers or a second copy.
@@ -1144,6 +1169,36 @@ pub fn gunzip(data: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(data).read_to_end(&mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod column_images {
+    use super::*;
+
+    #[test]
+    fn serial_zstd_checks_lengths_and_reuses_only_initialized_output() {
+        let mut output = vec![0x55; 1 << 20];
+        for (block_log, len) in [(16, 512 * 1024), (20, 512 * 1024 + 37)] {
+            let mut plain = vec![11u8; len];
+            let mut rng = fastrand::Rng::with_seed(89);
+            rng.fill(&mut plain[1 << 16..2 << 16]);
+            let options = Options { block_log, codec: Codec::Zstd, level: 1, encrypt: false };
+            let bytes = encode(&plain, &options, None).unwrap();
+            let mut dir = Directory::read(bytes.len() as u64, &mut |at, n| slice(&bytes, at, n), None).unwrap();
+            if block_log == 16 {
+                assert!(dir.blocks.iter().any(|b| b.codec == Codec::Raw));
+                assert!(dir.blocks.iter().any(|b| b.codec == Codec::Zstd));
+            }
+            assert!(dir.column_image(&bytes, &mut output, 1 << 20).unwrap());
+            assert_eq!(output, plain);
+            if block_log == 20 {
+                // Spare capacity must not let an overlong frame pass.
+                dir.logical -= 1;
+                let err = dir.column_image(&bytes, &mut output, 1 << 20).unwrap_err();
+                assert_eq!(defect_of(&err), Some(Defect::Block));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

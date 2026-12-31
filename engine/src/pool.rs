@@ -313,6 +313,13 @@ impl Drop for WaitGuard {
     }
 }
 
+/// A scheduling hint for callers with a cheaper serial algorithm. The
+/// normal pool dispatch must still handle a race or a nested invocation.
+pub(crate) fn can_split() -> bool {
+    let pool = global_pool();
+    pool.max_workers != 0 && pool.busy.try_lock().is_ok()
+}
+
 /// Execute `f(tid, actual_threads)` in parallel across up to `requested` threads.
 /// Thread `0` runs on the caller thread; threads `1..actual_threads` run on the
 /// persistent worker pool. Non-reentrant calls fall back cleanly to 1 thread.
