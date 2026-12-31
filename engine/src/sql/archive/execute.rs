@@ -451,10 +451,10 @@ fn prepare(
     mut selected: Vec<Option<Vec<u32>>>,
 ) -> Result<Prepared> {
     live.retain(|&p| selected[p].as_ref().is_none_or(|rows| !rows.is_empty()));
-    // The immutable index build validated the text and its UTF-8 boundaries.
     // Byte lengths and empty-string checks need only the adjacent offsets.
+    // An unindexed reader validates the bytes before retaining this view.
     let mut sizes = vec![false; store.columns.len()];
-    if store.index.is_some() && plan.aggregate {
+    if plan.aggregate {
         for x in plan.fields.iter().filter_map(Field::input).chain(&plan.keys) {
             if let Scalar::Length(c) = x { sizes[*c] = true; }
         }
@@ -521,7 +521,7 @@ fn prepare(
             }
             continue;
         }
-        if store.columns[col].1
+        if store.columns[col].1 && !sizes[col]
             && dictionary::stream_filter(store, plan, batches, &mut live, &mut selected, col, test)?
         {
             continue;

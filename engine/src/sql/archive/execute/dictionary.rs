@@ -61,10 +61,7 @@ pub(super) fn stream_filter(
     store.tick = store.tick.wrapping_add(1);
     let allowance = store.capacity / live.len();
     let previous: Vec<_> = live.iter().map(|&p| {
-        let cached = store.pages.get_mut(&(p, col)).map(|(page, age)| {
-            *age = store.tick;
-            page.clone()
-        });
+        let cached = store.cached_page((p, col), false, None);
         (cached, Mutex::new(selected[p].take()))
     }).collect();
     let read = |j: usize, buffer: &mut Arc<Vec<u8>>| {

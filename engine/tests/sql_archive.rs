@@ -326,6 +326,40 @@ fn unordered_groups_keep_later_matches_and_reload_excluded_key_frames() {
 }
 
 #[test]
+fn ordinary_length_scans_validate_strings_before_reusing_offsets() {
+    let dir = fixture();
+    let root = dir.path();
+    let sum = "SELECT SUM(OCTET_LENGTH(label)) FROM sales";
+    let filtered = "SELECT COUNT(*), SUM(OCTET_LENGTH(label)) FROM sales WHERE label <> ''";
+    let mut db = Archive::open(root, 8192).unwrap();
+    assert_eq!(db.query(sum).unwrap().rows, vec![vec![decimal(18)]]);
+    assert_eq!(db.query(filtered).unwrap().rows, vec![vec![N(7), decimal(18)]]);
+    // Reading a spelling must upgrade any offsets-only cache entry.
+    let r = db.query("SELECT label FROM sales WHERE label = 'é'").unwrap();
+    assert_eq!(r.rows, vec![vec![text("é")]; 3]);
+
+    // A tiny budget cannot retain either page. After a complete validation
+    // a length-only request need not open the byte payload again.
+    let mut tiny = Archive::open(root, 1).unwrap();
+    let mut disabled = Archive::open(root, 0).unwrap();
+    assert_eq!(tiny.query(sum).unwrap(), disabled.query(sum).unwrap());
+    fs::remove_file(root.join("0/1.str")).unwrap();
+    assert_eq!(tiny.query(filtered).unwrap().rows, vec![vec![N(7), decimal(18)]]);
+    assert!(disabled.query(sum).is_err());
+    tiny.clear();
+    assert!(tiny.query(sum).is_err());
+
+    // A failed scan cannot confer validity. Check both a malformed payload
+    // and valid UTF-8 with a dictionary offset in the middle of a character.
+    let part = root.join("0");
+    vector(&part, "1.str", Column::Bytes(vec![0xff; 8].into()));
+    assert!(tiny.query(sum).is_err());
+    vector(&part, "1.str", Column::Bytes("teaétea".as_bytes().to_vec().into()));
+    vector(&part, "1.off", Column::Ints(vec![0, 3, 4, 5, 8].into()));
+    assert!(tiny.query(sum).is_err());
+}
+
+#[test]
 fn clustered_lengths_filter_each_empty_spelling_and_merge_repeated_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

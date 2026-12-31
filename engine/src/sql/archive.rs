@@ -19,6 +19,7 @@ pub struct Archive {
     root: PathBuf,
     name: String,
     columns: Vec<(String, bool)>,
+    validated_text: Vec<bool>,
     rows: Vec<usize>,
     index: Option<index::Index>,
     blocks: BlockCache,
@@ -229,6 +230,7 @@ impl Archive {
         let index = index::Index::open(root, &manifest, columns.len(), rows.len())?;
         let block_budget = if index.is_some() { (cache_bytes / 5).min(256 << 20) } else { 0 };
         Ok(Self {
+            validated_text: vec![false; columns.len()],
             root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
             ranges: HashMap::new(),
             blocks: BlockCache::new(block_budget), block_budget,
@@ -271,6 +273,7 @@ impl Archive {
         self.pages.clear();
         self.codes.clear();
         self.ranges.clear();
+        self.validated_text.fill(false);
         self.blocks = BlockCache::new(self.block_budget);
         self.used = 0;
     }
@@ -332,6 +335,22 @@ impl Archive {
         self.fetch_inputs(batches, fields, parts, offsets_only, None)
     }
 
+    fn cached_page(
+        &mut self, key: (usize, usize), offsets_only: bool, window: Option<&std::ops::Range<usize>>,
+    ) -> Option<Arc<Page>> {
+        let (page, age) = self.pages.get_mut(&key)?;
+        if (!offsets_only && page.text.as_ref().is_some_and(|d| d.bytes.is_none()))
+            || page.window.as_ref().is_some_and(|old| {
+                window.is_none_or(|w| w.start < old.start || w.end > old.end)
+            })
+        {
+            self.used -= self.pages.remove(&key).unwrap().0.size();
+            return None;
+        }
+        *age = self.tick;
+        Some(page.clone())
+    }
+
     fn fetch_inputs(
         &mut self, batches: &mut [Batch], fields: &[usize], parts: &[usize], offsets_only: bool,
         selected: Option<&[Option<Vec<u32>>]>,
@@ -352,17 +371,8 @@ impl Archive {
                     let span = *rows.first()? as usize..*rows.last()? as usize + 1;
                     (span.len() * 2 <= self.rows[part]).then_some(span)
                 });
-                if self.pages.get(&key).is_some_and(|(p, _)| {
-                    (!offsets_only && p.text.as_ref().is_some_and(|d| d.bytes.is_none()))
-                        || p.window.as_ref().is_some_and(|old| {
-                            window.as_ref().is_none_or(|w| w.start < old.start || w.end > old.end)
-                        })
-                }) {
-                    self.used -= self.pages.remove(&key).unwrap().0.size();
-                }
-                if let Some((page, age)) = self.pages.get_mut(&key) {
-                    *age = self.tick;
-                    batches[part].pages[col] = Some(page.clone());
+                if let Some(page) = self.cached_page(key, offsets_only, window.as_ref()) {
+                    batches[part].pages[col] = Some(page);
                 } else {
                     missing.push((key, window));
                 }
@@ -381,7 +391,15 @@ impl Archive {
                     let bounds = self.index.as_ref().unwrap().ranges[c][p];
                     return (i, Page::window(&path, self.rows[p], range.clone(), bounds));
                 }
-                (i, Page::load(&path, self.rows[p], self.columns[c].1, offsets_only))
+                // A newly opened ordinary archive has no index attesting
+                // that all dictionary bytes and UTF-8 boundaries are valid.
+                // Validate before dropping those bytes on a length scan.
+                let checked = self.index.is_some() || self.validated_text[c];
+                let mut page = Page::load(&path, self.rows[p], self.columns[c].1, offsets_only && checked);
+                if offsets_only && let Ok(Page { text: Some(dict), .. }) = &mut page {
+                    dict.bytes = None;
+                }
+                (i, page)
             });
             pages.sort_unstable_by_key(|v| v.0);
             for (i, page) in pages {
@@ -400,6 +418,8 @@ impl Archive {
             for &c in fields {
                 if !self.columns[c].1 {
                     self.remember_ranges(c, parts, batches.iter().map(|b| b.page(c).bounds.unwrap()));
+                } else if self.capacity > 0 && parts.iter().copied().eq(0..parts.len()) {
+                    self.validated_text[c] = true;
                 }
             }
         }

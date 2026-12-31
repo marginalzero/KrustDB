@@ -559,7 +559,7 @@ pub(super) fn run_lengths<'a>(
     store: &mut super::Archive, plan: &Plan, batches: &'a mut [Batch],
 ) -> super::Result<Option<Vec<Winner<'a>>>> {
     let [Scalar::Number(key, _)] = &plan.keys[..] else { return Ok(None); };
-    if store.index.is_none() || store.rows.iter().sum::<usize>() < 65_536 { return Ok(None); }
+    if store.rows.iter().sum::<usize>() < 65_536 { return Ok(None); }
     let mut column = None;
     for field in &plan.fields {
         match field {

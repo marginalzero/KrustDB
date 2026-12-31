@@ -64,3 +64,5 @@ Even without a `scan/` directory, a handle can retain the per-row equality codes
 A complete numeric scan can also retain partition bounds in that budget. Later filters can skip partitions outside the requested range. A filtered count can use a partition's row count when its bounds prove that every row qualifies.
 
 An ordered read can skip a partition only when its best possible key cannot enter the requested page. A complete dictionary sort can retain bounds for nonempty strings using the first eight bytes. The reader checks tied prefixes against the full strings and preserves input order for equal keys. These bounds stay in memory and are discarded by `clear()`.
+
+For byte lengths, an indexed reader can use dictionary offsets directly. An unindexed reader first validates the text and UTF-8 boundaries. With retention enabled, a complete check covers later length reads on the same immutable column until `clear()`. Reading the actual strings still requires their bytes.
