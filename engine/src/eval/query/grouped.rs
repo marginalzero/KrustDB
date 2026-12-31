@@ -2293,10 +2293,6 @@ impl Database {
         let Some(by_col) = find_all(by_node) else {
             return Ok(None);
         };
-        let Some(dkey) = DirectKey::try_from(by_col) else {
-            return Ok(None);
-        };
-
         let mut preds = Vec::with_capacity(plan.filters.len());
         for filter in &plan.filters {
             let Some(p) = self.parse_fused_pred(session, filter, &schema, &find_all) else {
@@ -2320,6 +2316,9 @@ impl Database {
             return Ok(None);
         }
 
+        let Some(dkey) = DirectKey::try_from(by_col) else {
+            return Ok(None);
+        };
         let key_name = by_alias.clone().unwrap_or_else(|| "x".into());
         if plan.verb == QueryVerb::Select {
             let col_names: Vec<String> = plan
@@ -2991,13 +2990,10 @@ impl Database {
                 // aggregate. Keep the group even when every value is null.
                 let Expr::Apply(input, indices) = &arg.expr else { return None; };
                 let [selection] = indices.as_slice() else { return None; };
-                let mut node = selection;
-                for expected in [Builtin::Where, Builtin::Not, Builtin::Null] {
-                    let Expr::Apply(function, operands) = &node.expr else { return None; };
-                    if self.resolve_unshadowed_builtin(session, function, schema)? != expected { return None; }
-                    let [operand] = operands.as_slice() else { return None; };
-                    node = operand;
-                }
+                let Expr::Apply(function, operands) = &selection.expr else { return None; };
+                if self.resolve_unshadowed_builtin(session, function, schema)? != Builtin::Where { return None; }
+                let [mask] = operands.as_slice() else { return None; };
+                let node = self.non_null_input(session, schema, mask)?;
                 let col = find_col(input)?;
                 if !std::ptr::eq(col, find_col(node)?) { return None; }
                 let Column::Floats(xs) = col else { return None; };

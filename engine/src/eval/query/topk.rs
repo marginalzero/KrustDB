@@ -19,8 +19,10 @@ impl Best {
         let start = group * self.width;
         let slots = &mut self.data[start..start + self.width];
         let n = usize::from(self.sizes[group]);
+        // The list is descending with NaNs last. A tie, including
+        // either sign of zero, keeps the earlier input.
+        if n == self.width && (value <= slots[n - 1] || value.is_nan()) { return; }
         let key = float_sort_key(value, true);
-        if n == self.width && key >= float_sort_key(slots[n - 1], true) { return; }
         let mut pos = n.min(self.width - 1);
         while pos > 0 && key < float_sort_key(slots[pos - 1], true) {
             slots[pos] = slots[pos - 1];

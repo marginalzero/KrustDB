@@ -45,6 +45,26 @@ fn err_kind(db: &mut Database, s: &mut Session, src: &str) -> ErrorKind {
 }
 
 #[test]
+fn non_null_selection_preserves_types_and_resolves_only_plain_columns() {
+    let (mut db, mut s) = fresh();
+    eval(&mut db, &mut s, "n:150011;t:([]a:n#0N 1 0W -0W 3;b:n#\"i\"$0N 0 3 4;c:n#`cat``dog;d:n#0n 0w -0w -0.0 1);valid:{not null x}");
+    for col in ["a", "b", "c", "d"] {
+        same(&mut db, &mut s,
+            &format!("select from t where not null {col}"),
+            &format!("select from t where valid {col}"));
+        same(&mut db, &mut s,
+            &format!("select a,c from t where not null {col},b>1"),
+            &format!("select a,c from t where valid {col},b>1"));
+        same(&mut db, &mut s,
+            &format!("exec i from t where not null {col}"),
+            &format!("exec i from t where valid {col}"));
+    }
+    same(&mut db, &mut s,
+        "select c from t where not null a+d",
+        "select c from t where valid a+d");
+}
+
+#[test]
 fn grouped_median_omits_nulls_only_for_its_own_explicit_mask() {
     let (mut db, mut s) = fresh();
     eval(&mut db, &mut s, "t:([]g:0 0 0 1 1 1 2 2;x:0n 6 2 0n 0n 0n 0n 7;y:1 0n 3 3 4 5 0n 0n)");

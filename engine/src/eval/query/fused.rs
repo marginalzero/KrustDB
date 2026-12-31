@@ -1202,7 +1202,7 @@ impl Database {
         // Parse every filter predicate.
         let mut preds = Vec::with_capacity(plan.filters.len());
         for filter in &plan.filters {
-            preds.push(self.parse_fused_pred(session, filter, &schema, &find_col)?);
+            preds.push(self.parse_row_pred(session, filter, &schema, &find_col)?);
         }
 
         let total_rows = table.row_count();
@@ -1292,6 +1292,24 @@ impl Database {
                 }
                 self.globals.get(&session.qualify(name))
             }
+            _ => None,
+        }
+    }
+
+    // Recognize non-null row selections without allocating a bitmap and
+    // its negation. Keep aggregate selection and its reduction order intact.
+    pub(super) fn parse_row_pred<'a>(
+        &self, session: &Session, filter: &Node, schema: &[String],
+        find_col: &impl Fn(&Node) -> Option<&'a Column>,
+    ) -> Option<Pred<'a>> {
+        if let Some(pred) = self.parse_fused_pred(session, filter, schema, find_col) {
+            return Some(pred);
+        }
+        match find_col(self.non_null_input(session, schema, filter)?)? {
+            Column::Longs(xs) => Some(Pred::Long(xs, CmpOp::Ne, i64::MIN, xs.attr())),
+            Column::Ints(xs) => Some(Pred::Int(xs, CmpOp::Ne, i32::MIN, xs.attr())),
+            Column::Symbols(xs) => Some(Pred::SymNe(xs, 0)),
+            Column::Floats(xs) => Some(Pred::Float(xs, CmpOp::Ne, f64::NAN)),
             _ => None,
         }
     }
