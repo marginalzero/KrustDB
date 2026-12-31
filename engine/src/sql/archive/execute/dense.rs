@@ -11,10 +11,10 @@ pub(super) fn distinct(ids: &Codes, jobs: &[Work]) -> i64 {
         let mut bits = vec![0u64; words];
         for job in jobs[t..].iter().step_by(tasks) {
             let page = &ids.ids[job.part];
-            for row in job.iter() {
-                let id = page[row.offset()] as usize;
+            job.visit_codes(page, |_, code| {
+                let id = code as usize;
                 bits[id / 64] |= 1 << (id % 64);
-            }
+            });
         }
         bits
     });
@@ -106,12 +106,9 @@ enum PairKeys<'a> {
 }
 
 impl PairKeys<'_> {
-    fn visit(self, j: &Work, mut emit: impl FnMut(Row, u32)) {
+    fn visit(self, j: &Work, emit: impl FnMut(Row, u32)) {
         match self {
-            Self::Single(ids) => {
-                let page = &ids.ids[j.part];
-                for row in j.iter() { emit(row, page[row.offset()]); }
-            }
+            Self::Single(ids) => j.visit_codes(&ids.ids[j.part], emit),
             Self::Compound(packed, batches) => for_each_packed_pair(packed, batches, j, emit),
         }
     }
@@ -322,22 +319,23 @@ pub(super) fn candidates(ids: &Codes, jobs: &[Work], width: usize, keep: usize, 
         let mut bins = vec![0u32; width];
         for j in jobs[t..].iter().step_by(threads) {
             let page = &ids.ids[j.part];
-            for row in j.iter() {
-                bins[page[row.offset()] as usize & (width - 1)] += 1;
-            }
+            j.visit_codes(page, |_, code| bins[code as usize & (width - 1)] += 1);
         }
         bins
     });
-    let mut counts = vec![0u32; width];
-    for partial in partial {
-        for (n, c) in counts.iter_mut().zip(partial) { *n += c; }
+    let mut iter = partial.into_iter();
+    let mut counts = iter.next()?;
+    for page in iter {
+        for (n, &c) in counts.iter_mut().zip(&page) { *n += c; }
     }
-    let mut order: Vec<_> = (0..width).collect();
-    let (_, &mut boundary, _) = order.select_nth_unstable_by_key(keep, |&i| std::cmp::Reverse(counts[i]));
-    let threshold = counts[boundary];
-    if order[..keep].iter().filter(|&&i| counts[i] > threshold).count() < k { return None; }
-    order.truncate(keep);
-    Some((order, threshold))
+    // Select on contiguous counts. A bucket tied at the cutoff cannot
+    // supply a winner under the strict proof, so omit all such ties.
+    let threshold = *counts.clone().select_nth_unstable(width - keep - 1).1;
+    let mut order = Vec::with_capacity(keep);
+    for (i, &c) in counts.iter().enumerate() {
+        if c > threshold { order.push(i); }
+    }
+    (order.len() >= k).then_some((order, threshold))
 }
 
 fn frequent<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Codes, n: usize) -> Option<Vec<Winner<'a>>> {
@@ -353,19 +351,19 @@ fn frequent<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Codes, n
     let keep = (k * 8).max(64);
     let (order, threshold) = candidates(ids, jobs, width, keep, k)?;
     let stride = ids.len.div_ceil(width);
-    let len = keep * stride;
+    let len = order.len() * stride;
     if len.saturating_mul(threads) > 4_194_304 { return None; }
     let mut base = vec![u32::MAX; width];
-    for (i, &b) in order[..keep].iter().enumerate() { base[b] = (i * stride) as u32; }
+    for (i, &b) in order.iter().enumerate() { base[b] = (i * stride) as u32; }
     let partial = pool::collect_parallel(threads, |t| {
         let mut bins = vec![Bin::default(); len];
         for j in jobs[t..].iter().step_by(threads) {
             let page = &ids.ids[j.part];
-            for row in j.iter() {
-                let id = page[row.offset()] as usize;
+            j.visit_codes(page, |row, id| {
+                let id = id as usize;
                 let start = base[id & (width - 1)];
                 if start != u32::MAX { bins[start as usize + id / width].add(row); }
-            }
+            });
         }
         bins
     });
@@ -586,9 +584,7 @@ pub(super) fn grouped<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids:
             let mut bins = vec![Bin::default(); ids.len];
             for job in jobs[t..].iter().step_by(threads) {
                 let page = &ids.ids[job.part];
-                for row in job.iter() {
-                    bins[page[row.offset()] as usize].add(row);
-                }
+                job.visit_codes(page, |row, code| bins[code as usize].add(row));
             }
             bins
         });
@@ -630,10 +626,10 @@ pub(super) fn grouped<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids:
         let page = &ids.ids[job.part];
         let size = job.range.len().div_ceil(slots);
         let mut parts: Vec<Vec<(Row, u32)>> = (0..slots).map(|_| Vec::with_capacity(size + size / 8)).collect();
-        for row in job.iter() {
-            let k = page[row.offset()] as usize;
+        job.visit_codes(page, |row, code| {
+            let k = code as usize;
             parts[k & (slots - 1)].push((row, (k >> shift) as u32));
-        }
+        });
         parts
     });
     let len = ids.len.div_ceil(slots);

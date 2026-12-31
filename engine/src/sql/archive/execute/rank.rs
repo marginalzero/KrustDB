@@ -357,6 +357,69 @@ pub(super) fn counts<'a>(
     Ok(Some(reduce(plan, batches, replay.entries(plan, batches, parts), n, parts.exact)))
 }
 
+// A component can be frequent while each combination is rare. For
+// wider packed keys count buckets of the complete tuple instead. A byte
+// per bucket bounds the working set. Every saturated bucket must survive
+// the cutoff, so an omitted bucket's byte is always its exact row count.
+fn packed_candidates(packed: &Packed<'_>, batches: &[Batch], jobs: &[Work], n: usize) -> Option<(Vec<Work>, u32)> {
+    let width = n.div_ceil(20).clamp(131_072, 4_194_304).next_power_of_two();
+    let threads = pool::query_threads(0).min(jobs.len()).min((64 << 20) / width);
+    let bytes = width.saturating_mul(threads);
+    if !crate::memory::fits_scratch(bytes) { return None; }
+    let shift = 64 - width.ilog2();
+    let bucket = |key: u64| (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
+    let partial = pool::collect_parallel(threads, |t| {
+        let mut counts = vec![0u8; width];
+        for job in jobs[t..].iter().step_by(threads) {
+            packed.visit(batches, job, |_, key| {
+                let count = &mut counts[bucket(key)];
+                *count = count.saturating_add(1);
+            });
+        }
+        counts
+    });
+    let mut iter = partial.into_iter();
+    let mut counts = iter.next()?;
+    for page in iter {
+        for (a, &b) in counts.iter_mut().zip(&page) { *a = a.saturating_add(b); }
+    }
+
+    let mut histogram = [0usize; 256];
+    for &count in &counts { histogram[count as usize] += 1; }
+    let mut keep = 0;
+    let cutoff = (2..=255).rev().find(|&i| {
+        keep += histogram[i];
+        keep >= width / 256
+    })? as u8;
+    let selected = pool::collect_parallel(jobs.len(), |i| {
+        let job = &jobs[i];
+        let mut rows = Vec::with_capacity(job.range.len() / 64);
+        packed.visit(batches, job, |row, key| {
+            if counts[bucket(key)] >= cutoff { rows.push(row.offset() as u32); }
+        });
+        Work { part: job.part, range: 0..rows.len(), rows: Some(std::sync::Arc::new(rows)) }
+    });
+    Some((selected, u32::from(cutoff - 1)))
+}
+
+fn component_candidates(ids: &super::Codes, jobs: &[Work], n: usize, k: usize, by_distinct: bool) -> Option<(Vec<Work>, u32)> {
+    let width = (n / 64).clamp(65_536, 1_048_576).next_power_of_two();
+    let keep = if by_distinct { (k * 8).max(64) } else { width / 128 };
+    let (order, threshold) = dense::candidates(ids, jobs, width, keep, k)?;
+    let mut allowed = vec![false; width];
+    for i in order { allowed[i] = true; }
+    let subset = pool::collect_parallel(jobs.len(), |i| {
+        let j = &jobs[i];
+        let page = &ids.ids[j.part];
+        let mut rows = Vec::with_capacity(j.range.len() / 64);
+        j.visit_codes(page, |row, code| {
+            if allowed[code as usize & (width - 1)] { rows.push(row.offset() as u32); }
+        });
+        Work { part: j.part, range: 0..rows.len(), rows: Some(std::sync::Arc::new(rows)) }
+    });
+    Some((subset, threshold))
+}
+
 /// Neither the frequency of a compound key nor the distinct count in a
 /// group can exceed the frequency of a component. Rank only promising
 /// buckets, but fall back if any omitted bucket could tie the last winner.
@@ -371,19 +434,11 @@ pub(super) fn narrow<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], job
     let n: usize = jobs.iter().map(|j| j.range.len()).sum();
     let ids = keys.iter().filter_map(|key| codes(key, batches)).max_by_key(|c| c.len)?;
     if n < 1_000_000 || ids.len < 65_536 { return None; }
-    let width = (n / 64).clamp(65_536, 1_048_576).next_power_of_two();
-    let keep = if by_distinct { (k * 8).max(64) } else { width / 128 };
-    let (order, threshold) = dense::candidates(ids, jobs, width, keep, k)?;
-    let mut allowed = vec![false; width];
-    for i in order { allowed[i] = true; }
-    let subset = pool::collect_parallel(jobs.len(), |i| {
-        let j = &jobs[i];
-        let page = &ids.ids[j.part];
-        let rows: Vec<u32> = j.iter()
-            .filter(|row| allowed[page[row.offset()] as usize & (width - 1)])
-            .map(|row| row.offset() as u32).collect();
-        Work { part: j.part, range: 0..rows.len(), rows: Some(std::sync::Arc::new(rows)) }
-    });
+    let (subset, threshold) = if by_frequency && keys.len() >= 3 && let Some(packed) = Packed::build(keys, batches) {
+        packed_candidates(&packed, batches, jobs, n)?
+    } else {
+        component_candidates(ids, jobs, n, k, by_distinct)?
+    };
     if subset.iter().map(|j| j.range.len()).sum::<usize>() > n / 2 { return None; }
     let parts = partition(keys, batches, &subset, None, by_frequency);
     let best = if by_distinct {
@@ -402,4 +457,36 @@ pub(super) fn narrow<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], job
     (best.len() == k && best.iter().all(|row| {
         matches!(row.values[index], Metric::Cell(Cell::Number(n)) if n > i128::from(threshold))
     })).then_some(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::Codes;
+    use std::sync::Arc;
+
+    #[test]
+    fn packed_cutoff_keeps_saturated_buckets_and_all_occurrences_of_possible_winners() {
+        let values: Vec<u32> = (0..32_768).map(|i| if i < 800 { 0 } else { i / 4 }).collect();
+        let codes = Codes { ids: vec![values], len: 8192, empty: None };
+        let packed = Packed(vec![(Piece::Code(&codes), 0), (Piece::Code(&codes), 13)], 26);
+        let rows: Vec<u32> = (16_384..32_768).step_by(2).collect();
+        let jobs = [
+            Work { part: 0, range: 0..16_384, rows: None },
+            Work { part: 0, range: 0..rows.len(), rows: Some(Arc::new(rows)) },
+        ];
+        let count = |jobs: &[Work]| {
+            let mut bins = vec![0u32; codes.len];
+            for row in jobs.iter().flat_map(Work::iter) { bins[codes.ids[0][row.offset()] as usize] += 1; }
+            bins
+        };
+        let (subset, threshold) = packed_candidates(&packed, &[], &jobs, 24_576).unwrap();
+        let all = count(&jobs);
+        let kept = count(&subset);
+        assert_eq!(kept[0], 800);
+        assert!(kept.iter().skip(200).any(|&n| n == 0));
+        for (n, got) in all.into_iter().zip(kept) {
+            assert!(n == got || (n <= threshold && got == 0));
+        }
+    }
 }

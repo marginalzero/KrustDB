@@ -254,6 +254,19 @@ impl Work {
     fn iter(&self) -> impl Iterator<Item = Row> + '_ {
         self.range.clone().map(|i| Row::new(self.part, self.rows.as_ref().map_or(i as u32, |v| v[i])))
     }
+
+    // Keep dense scans on contiguous slices and resolve sparse offsets
+    // only when a predicate actually selected a subset of this page.
+    #[inline]
+    fn visit_codes(&self, page: &[u32], mut emit: impl FnMut(Row, u32)) {
+        if let Some(rows) = &self.rows {
+            for &off in &rows[self.range.clone()] { emit(Row::new(self.part, off), page[off as usize]); }
+        } else {
+            for (i, &code) in page[self.range.clone()].iter().enumerate() {
+                emit(Row::new(self.part, (self.range.start + i) as u32), code);
+            }
+        }
+    }
 }
 
 // None means this predicate needs to inspect rows. Range metadata is
@@ -775,70 +788,76 @@ impl<'a> Packed<'a> {
         }
         out
     }
+
+    // Share the hot encoders between partitioning and frequency sketches.
+    // Hoist type and sign tests out of the row loop.
+    fn visit(&self, batches: &[Batch], j: &Work, mut emit: impl FnMut(Row, u64)) {
+        let part = j.part;
+        macro_rules! visit {
+            ($key:expr) => {{
+                if let Some(rows) = &j.rows {
+                    for &i in &rows[j.range.clone()] { emit(Row::new(part, i), ($key)(i as usize)); }
+                } else {
+                    for i in j.range.clone() { emit(Row::new(part, i as u32), ($key)(i)); }
+                }
+                return;
+            }};
+        }
+        match self.0.as_slice() {
+            [(Piece::Code(c0), 0), (Piece::Code(c1), s1)] => {
+                let (a, b) = (&c0.ids[part][..], &c1.ids[part][..]);
+                visit!(|i: usize| u64::from(a[i]) | (u64::from(b[i]) << s1));
+            }
+            [(Piece::Code(c0), 0), (Piece::Minute(mc), s1), (Piece::Code(c2), s2)] => {
+                let (a, b) = (&c0.ids[part][..], &c2.ids[part][..]);
+                let mp = batches[part].page(*mc);
+                let nonneg = mp.bounds.is_some_and(|(lo, _)| lo >= 0);
+                macro_rules! run_min {
+                    ($minute:expr) => {
+                        visit!(|i: usize| u64::from(a[i]) | (($minute)(i) << s1) | (u64::from(b[i]) << s2))
+                    };
+                }
+                match &mp.values {
+                    Numbers::Int(ts) if nonneg => {
+                        let ts = &ts[..];
+                        run_min!(|i: usize| u64::from(((ts[i] as u32) % 3600) / 60));
+                    }
+                    Numbers::Int(ts) => run_min!(|i: usize| i64::from(ts[i]).div_euclid(60).rem_euclid(60) as u64),
+                    Numbers::Long(ts) if nonneg => run_min!(|i: usize| ((ts[i] as u64) % 3600) / 60),
+                    Numbers::Long(ts) => run_min!(|i: usize| ts[i].div_euclid(60).rem_euclid(60) as u64),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        for row in j.iter() { emit(row, self.get(batches, row)); }
+    }
 }
 
 /// Keep the first row of a run for stable tie-breaking. Only count-only
 /// plans can fold adjacent equal keys without inspecting any payloads.
-fn scatter_keys(
-    j: &Work, parts: &mut [Vec<Entry>], counts_only: bool, key: impl Fn(usize) -> u64,
-) {
+fn scatter_packed(packed: &Packed<'_>, batches: &[Batch], j: &Work, counts_only: bool, parts: &mut [Vec<Entry>]) {
     let mask = parts.len() - 1;
     let mut emit = |k, row, weight| {
         let hash = mix64(k);
         parts[hash as usize & mask].push(Entry { hash, row, weight });
     };
-    if counts_only {
-        let mut rows = j.iter();
-        let Some(mut first) = rows.next() else { return };
-        let mut last = key(first.offset());
-        let mut n = 1;
-        for row in rows {
-            let k = key(row.offset());
-            if last == k {
-                n += 1;
-            } else {
-                emit(last, first, n);
-                last = k;
-                first = row;
-                n = 1;
-            }
-        }
-        emit(last, first, n);
-    } else {
-        for row in j.iter() { emit(key(row.offset()), row, 1); }
+    if !counts_only {
+        packed.visit(batches, j, |row, k| emit(k, row, 1));
+        return;
     }
-}
-
-fn scatter_packed_fast(packed: &Packed<'_>, batches: &[Batch], j: &Work, counts_only: bool, parts: &mut [Vec<Entry>]) -> bool {
-    let part = j.part;
-    match packed.0.as_slice() {
-        [(Piece::Code(c0), 0), (Piece::Code(c1), s1)] => {
-            let (a, b) = (&c0.ids[part], &c1.ids[part]);
-            scatter_keys(j, parts, counts_only, |i| u64::from(a[i]) | (u64::from(b[i]) << s1));
-            true
-        }
-        [(Piece::Code(c0), 0), (Piece::Minute(mc), s1), (Piece::Code(c2), s2)] => {
-            let (a, b) = (&c0.ids[part], &c2.ids[part]);
-            let mp = batches[part].page(*mc);
-            let nonneg = mp.bounds.is_some_and(|(lo, _)| lo >= 0);
-            macro_rules! run_min {
-                ($minute:expr) => {
-                    scatter_keys(j, parts, counts_only, |i| {
-                        u64::from(a[i]) | (($minute)(i) << s1) | (u64::from(b[i]) << s2)
-                    })
-                };
+    let mut pending = None;
+    packed.visit(batches, j, |row, k| {
+        if let Some((prev, first, n)) = &mut pending {
+            if k == *prev {
+                *n += 1;
+                return;
             }
-            match &mp.values {
-                Numbers::Int(ts) if nonneg => run_min!(|i: usize| u64::from(((ts[i] as u32) % 3600) / 60)),
-                Numbers::Int(ts) => run_min!(|i: usize| i64::from(ts[i]).div_euclid(60).rem_euclid(60) as u64),
-                Numbers::Long(ts) if nonneg => run_min!(|i: usize| ((ts[i] as u64) % 3600) / 60),
-                Numbers::Long(ts) => run_min!(|i: usize| ts[i].div_euclid(60).rem_euclid(60) as u64),
-                _ => return false,
-            }
-            true
+            emit(*prev, *first, *n);
         }
-        _ => false,
-    }
+        pending = Some((k, row, 1));
+    });
+    if let Some((k, first, n)) = pending { emit(k, first, n); }
 }
 
 fn partition(keys: &[Scalar], batches: &[Batch], jobs: &[Work], repeated: Option<usize>, counts_only: bool) -> Partitioned {
@@ -850,9 +869,8 @@ fn partition(keys: &[Scalar], batches: &[Batch], jobs: &[Work], repeated: Option
         let j = &jobs[i];
         let reserve = if repeated.is_some() { 0 } else { j.range.len().div_ceil(slots) };
         let mut parts: Vec<Vec<Entry>> = (0..slots).map(|_| Vec::with_capacity(reserve + reserve / 8)).collect();
-        if repeated.is_none() && let Some(packed) = &packed
-            && scatter_packed_fast(packed, batches, j, counts_only, &mut parts)
-        {
+        if repeated.is_none() && let Some(packed) = &packed {
+            scatter_packed(packed, batches, j, counts_only, &mut parts);
             return parts;
         }
         let pair = match keys {
