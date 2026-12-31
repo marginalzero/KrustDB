@@ -45,7 +45,9 @@ For a new archive, `--index-with` builds the index before publication. The impor
 echo 'SELECT COUNT(DISTINCT shop) FROM orders' | "$db" --column-store "$work/indexed"
 ```
 
-Indexes cost additional space and import time. Range bounds skip partitions that cannot match. Equality codes support grouping and distinct counts across partitions. Ordering uses the original values. Substring filters rule out blocks where a sequence is absent and check possible matches against the original bytes. No query results are stored.
+Indexes cost additional space and import time. Range bounds skip partitions that cannot match. Equality codes support grouping and distinct counts across partitions. Substring filters rule out blocks where a sequence is absent and check possible matches against the original bytes. No query results are stored.
+
+New indexes record whether every local dictionary in a column is strictly sorted. For a short ordered page, the reader can rank rows by local dictionary position and then compare the winning strings across partitions. Older indexes remain readable and use the original text ordering path.
 
 ## Format and limits
 

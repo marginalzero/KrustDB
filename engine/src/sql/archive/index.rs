@@ -11,6 +11,7 @@ const MAGIC: &[u8] = b"KrustIndex1\n";
 pub(super) const IDS: u8 = 1;
 pub(super) const GRAMS: u8 = 2;
 pub(super) const BLOCKS: u8 = 4;
+pub(super) const SORTED_TEXT: u8 = 8;
 
 pub(super) struct Index {
     pub(super) columns: Vec<u8>,
@@ -80,18 +81,31 @@ impl Archive {
             let mut batches = self.batches();
             let text = self.columns[c].1;
             self.fetch(&mut batches, &[c], &parts)?;
-            for (lo, hi) in pool::collect_parallel(parts.len(), |i| {
+            let mut sorted = text;
+            for (lo, hi, ordered) in pool::collect_parallel(parts.len(), |i| {
                 let page = batches[i].page(c);
-                if let Some(bounds) = page.bounds { return bounds; }
+                if let Some((lo, hi)) = page.bounds { return (lo, hi, false); }
                 // The text path uses these bounds with a nonempty filter.
                 // Unused dictionary entries can only widen the range.
                 let dict = page.text.as_ref().unwrap();
-                (0..dict.len()).map(|id| dict.get(id)).filter(|s| !s.is_empty())
-                    .map(text_prefix).fold((i64::MAX, i64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
+                // Duplicate spellings may have different physical IDs,
+                // so only strict byte order permits direct comparisons.
+                let mut entries = (0..dict.len()).map(|id| dict.get(id));
+                if entries.clone().is_sorted_by(|a, b| a < b) {
+                    return match entries.find(|s| !s.is_empty()) {
+                        Some(first) => (text_prefix(first), text_prefix(dict.get(dict.len() - 1)), true),
+                        None => (i64::MAX, i64::MIN, true),
+                    };
+                }
+                let (lo, hi) = entries.filter(|s| !s.is_empty()).map(text_prefix)
+                    .fold((i64::MAX, i64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                (lo, hi, false)
             }) {
+                sorted &= ordered;
                 ranges.extend_from_slice(&lo.to_le_bytes());
                 ranges.extend_from_slice(&hi.to_le_bytes());
             }
+            if sorted { *entry |= SORTED_TEXT; }
             if !text {
                 // Avoid a second copy of narrow measures and nearly unique
                 // keys. This sample only controls the choice of indexes.

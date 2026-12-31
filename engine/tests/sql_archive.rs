@@ -353,6 +353,47 @@ fn conditional_keys_synthesize_empty_and_decode_long_pages_after_offset() {
 }
 
 #[test]
+fn ordered_dictionary_ids_are_local_and_ties_preserve_input_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let parts = [
+        ["", "a", "é", "猫"],
+        ["", "b", "c", "é"],
+        ["a", "c", "x", "z"],
+    ];
+    fs::write(root.join("columns"), "KrustColumns1 products\n1120 1120 1120\nid long\nname text\n").unwrap();
+    for (p, words) in parts.iter().enumerate() {
+        let folder = root.join(p.to_string());
+        fs::create_dir(&folder).unwrap();
+        let ids = (0..1120).map(|i| p as i32 * 1120 + i).collect::<Vec<_>>();
+        let codes = (0..1120).map(|i| if i % 19 == 0 { 1u8 } else if i % 3 == 0 { 0 } else { 2 }).collect::<Vec<_>>();
+        let mut offsets = vec![0];
+        for s in words { offsets.push(offsets.last().unwrap() + s.len() as i32); }
+        vector(&folder, "0", Column::Ints(ids.into()));
+        vector(&folder, "1", Column::Bytes(codes.into()));
+        vector(&folder, "1.off", Column::Ints(offsets.into()));
+        vector(&folder, "1.str", Column::Bytes(words.concat().into_bytes().into()));
+    }
+    let queries = [
+        "SELECT id,name FROM products WHERE name <> '' ORDER BY name LIMIT 10",
+        "SELECT id,name FROM products WHERE name <> '' ORDER BY name DESC LIMIT 96 OFFSET 12",
+        "SELECT name,id FROM products ORDER BY name LIMIT 15 OFFSET 5",
+        "SELECT name,id FROM products WHERE name='é' ORDER BY name LIMIT 7",
+        "SELECT id,name FROM products WHERE name <> '' ORDER BY name,id DESC LIMIT 20",
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| plain.query(q).unwrap()).collect();
+    Archive::build_index(root).unwrap();
+    for budget in [0, 128, 4096, 1 << 20] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for i in (0..queries.len()).chain((0..queries.len()).rev()) {
+            assert_eq!(db.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(db.cached_bytes() <= budget);
+        }
+    }
+}
+
+#[test]
 fn pruned_codes_only_cover_loaded_partitions_and_case_can_skip_text() {
     let dir = fixture();
     let root = dir.path();

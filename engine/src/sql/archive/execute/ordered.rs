@@ -84,6 +84,67 @@ pub(super) fn top(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Re
     subset(store, plan, batches, &parts)
 }
 
+// A strictly sorted dictionary gives exact order within this partition.
+// Only its best k rows can win globally. Read the actual spellings for
+// their cross-partition comparisons, preserving original row-order ties.
+fn sorted_text(
+    store: &mut Archive, plan: &Plan, batches: &mut [Batch], parts: &[usize], col: usize, desc: bool, cap: usize,
+) -> Result<Vec<Row>> {
+    let nonempty = !plan.filters.is_empty();
+    store.fetch_view(batches, &[col], parts, true)?;
+    let partial = pool::collect_parallel(parts.len(), |i| {
+        let p = parts[i];
+        let page = batches[p].page(col);
+        let dict = page.text.as_ref().unwrap();
+        let first = u32::from(nonempty && dict.offsets[1] == 0);
+        let order = |id: u32| if desc { !id } else { id };
+        let mut best = Vec::with_capacity(cap * 2);
+        let mut cutoff = None;
+        let mut push = |i: usize, id: u32| {
+            if id < first { return; }
+            let rank = order(id);
+            if cutoff.is_some_and(|worst| rank >= worst) { return; }
+            best.push((rank, Row::new(p, i as u32)));
+            if best.len() == 2 * cap {
+                cutoff = Some(best.select_nth_unstable(cap - 1).1.0);
+                best.truncate(cap);
+            }
+        };
+        macro_rules! scan {
+            ($v:expr) => {
+                for (i, &id) in $v.iter().enumerate() { push(i, id as u32); }
+            };
+        }
+        match &page.values {
+            Numbers::Byte(v) => scan!(v),
+            Numbers::Short(v) => scan!(v),
+            Numbers::Int(v) => scan!(v),
+            Numbers::Long(v) => scan!(v),
+        }
+        best.sort_unstable();
+        best.truncate(cap);
+        let projection = if best.is_empty() || dict.bytes.is_some() {
+            None
+        } else {
+            let mut ids: Vec<_> = best.iter().map(|&(rank, _)| order(rank) as usize).collect();
+            if desc { ids.reverse(); }
+            ids.dedup();
+            Some(store.project_dictionary(p, col, page, &ids)?)
+        };
+        Ok::<_, String>((best, projection))
+    });
+    let mut best = Vec::new();
+    for (&p, result) in parts.iter().zip(partial) {
+        let (rows, projection) = result?;
+        if let Some(page) = projection { batches[p].pages[col] = Some(std::sync::Arc::new(page)); }
+        best.extend(rows.into_iter().map(|(_, row)| row));
+    }
+    let cmp = |&a: &Row, &b: &Row| row_order(plan, batches, a, b);
+    take_best(&mut best, cap, cmp);
+    best.sort_unstable_by(cmp);
+    Ok(best)
+}
+
 fn subset(store: &mut Archive, plan: &Plan, batches: &mut [Batch], parts: &[usize]) -> Result<Option<Vec<Row>>> {
     let Some(&(field, desc)) = plan.order.first() else { return Ok(None) };
     let cap = plan.skip.saturating_add(plan.take);
@@ -94,6 +155,11 @@ fn subset(store: &mut Archive, plan: &Plan, batches: &mut [Batch], parts: &[usiz
         Field::Key(Scalar::Text(c)) if plan.order.len() == 1 && cap <= 256
             && plan.filters.iter().all(|(i, t)| *i == c && matches!(t, Test::Text(..))) =>
         {
+            if store.index.as_ref().is_some_and(|i| i.columns[c] & crate::sql::archive::index::SORTED_TEXT != 0)
+                && plan.filters.iter().all(|(_, t)| matches!(t, Test::Text(s, true) if s.is_empty()))
+            {
+                return sorted_text(store, plan, batches, parts, c, desc, cap).map(Some);
+            }
             store.fetch(batches, &[c], parts)?;
             return Ok(text(plan, batches, parts, c, desc, cap));
         }

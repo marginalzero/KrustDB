@@ -90,6 +90,29 @@ impl Archive {
         Ok(Some(bytes.chunks_exact(w).map(number).collect()))
     }
 
+    // The code and offsets are already resident. Keep a query-local
+    // projection of the chosen sorted IDs, with an empty span elsewhere.
+    pub(super) fn project_dictionary(&self, p: usize, c: usize, page: &Page, ids: &[usize]) -> Result<Page> {
+        let cache = &self.index.as_ref().unwrap().blocks;
+        let path = self.root.join(p.to_string()).join(c.to_string());
+        let mut data = Vector::new(cache, path.with_extension("str"));
+        if data.width()? != Some(1) { return Page::load(&path, self.rows[p], true, false); }
+        let dict = page.text.as_ref().unwrap();
+        let mut offsets = vec![0i32; dict.len() + 1];
+        let mut bytes = Vec::new();
+        let mut filled = 0;
+        for &id in ids {
+            let start = dict.offsets[id] as usize;
+            let len = dict.offsets[id + 1] as usize - start;
+            offsets[filled..=id].fill(bytes.len() as i32);
+            bytes.extend_from_slice(&data.read(16 + start, len)?);
+            filled = id + 1;
+        }
+        offsets[filled..].fill(bytes.len() as i32);
+        let text = super::super::Dictionary { offsets: offsets.into(), bytes: Some(bytes.into()) };
+        Ok(Page { values: page.values.clone(), text: Some(text), bounds: None, blocks: Vec::new() })
+    }
+
     fn project(&self, p: usize, c: usize, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) -> Result<()> {
         let text = self.columns[c].1;
         let path = self.root.join(p.to_string()).join(c.to_string());

@@ -55,6 +55,28 @@ impl Numbers {
             Self::Long(xs) => 8 * xs.len(),
         }
     }
+
+    // All partitions are nonempty. Check dense dictionary IDs with
+    // the same vector reductions used to derive numeric block bounds.
+    fn valid_ids(&self, len: usize) -> bool {
+        let (lo, hi) = match self {
+            Self::Byte(xs) => {
+                if len > u8::MAX as usize { return true; }
+                let (lo, hi) = simd::minmax_u8(xs);
+                (i64::from(lo), i64::from(hi))
+            }
+            Self::Short(xs) => {
+                let (lo, hi) = simd::minmax_i16(xs);
+                (i64::from(lo), i64::from(hi))
+            }
+            Self::Int(xs) => {
+                let (lo, hi) = simd::minmax_i32(xs);
+                (i64::from(lo), i64::from(hi))
+            }
+            Self::Long(xs) => simd::minmax_i64(xs),
+        };
+        lo >= 0 && (hi as u64) < len as u64
+    }
 }
 
 struct Dictionary {
@@ -103,7 +125,7 @@ impl Page {
                 return Err("invalid dictionary offsets".into());
             };
             if offsets.len() < 2 || offsets.len() > rows + 1 || offsets[0] != 0 || !offsets.is_sorted()
-                || (0..rows).any(|i| values.get(i) as u64 >= (offsets.len() - 1) as u64)
+                || !values.valid_ids(offsets.len() - 1)
             {
                 return Err("inconsistent dictionary".into());
             }
