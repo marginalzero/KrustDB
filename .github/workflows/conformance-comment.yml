@@ -1,0 +1,29 @@
+name: Conformance PR comment
+
+on:
+  workflow_run:
+    workflows: [conformance]
+    types: [completed]
+
+jobs:
+  comment:
+    # Same-repository PRs report directly from the conformance workflow.
+    if: github.event.repository.private && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name != github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: conformance-comment-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    steps:
+      # Run the reporter from the base repository, including for fork PRs.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Update conformance results on the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/conformance-comment.py

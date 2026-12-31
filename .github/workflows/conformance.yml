@@ -1,0 +1,89 @@
+# Runs native workspace tests, Clippy, and the separately linked C client on
+# Linux and macOS for every pull request. Only private repositories with
+# access to the separate conformance catalog can resolve its GitHub action.
+#
+# The conformance server allows IPC clients to use files (--remote-files),
+# because the catalog's file cases arrive over IPC.
+name: conformance
+run-name: Conformance for PR ${{ github.event.pull_request.number }}
+
+on:
+  pull_request:
+
+jobs:
+  workspace-checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the current stable Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: Cache Cargo build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: workspace-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('engine/src/**', 'capi/src/**') }}
+          restore-keys: workspace-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Run workspace tests (including native C client)
+        run: python3 capi/tests/workspace.py
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  kdb-conformance:
+    if: github.event.repository.private && github.event.pull_request.user.login == 'hjoncour'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the current stable Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache the server build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: server-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('engine/src/**') }}
+          restore-keys: server-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Build the server
+        run: cargo build --release --locked -p krustdb-engine --bin krustdb
+      - name: Record conformance configuration
+        run: |
+          {
+            echo "### Conformance run metadata"
+            echo "- Engine commit: \`$(git rev-parse HEAD)\`"
+            echo "- Suite commit: \`bea24d80c1f719a72ce62cdb279ac3fcf956a71cebdf83566154969aaf1036bb\`"
+            echo "- Platform: \`${{ runner.os }}\`"
+            echo "- Server invocation: \`krustdb -p {port} --remote-files --q41-partition-errors --q41-partial-upsert\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: kdb+ conformance
+        uses: marginalzero/test_db@bea24d80c1f719a72ce62cdb279ac3fcf956a71cebdf83566154969aaf1036bb
+        with:
+          portable-contracts: "true"
+          artifact-name: conformance-results-${{ github.run_attempt }}
+          server: ${{ github.workspace }}/target/release/krustdb -p {port} --remote-files --q41-partition-errors --q41-partial-upsert
+
+  comment:
+    needs: kdb-conformance
+    if: always() && needs.kdb-conformance.result != 'skipped' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: conformance-comment-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Update conformance results on the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_CONCLUSION: ${{ needs.kdb-conformance.result }}
+        run: python3 .github/scripts/conformance-comment.py
