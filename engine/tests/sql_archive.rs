@@ -221,6 +221,130 @@ fn rejects_unsupported_queries_and_malformed_dictionaries() {
 }
 
 #[test]
+fn clustered_lengths_filter_each_empty_spelling_and_merge_repeated_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 logs\n65011 65011\nsite long\nkind text\nother long\n").unwrap();
+    for part in 0..2 {
+        let path = root.join(part.to_string());
+        fs::create_dir(&path).unwrap();
+        let keys: Vec<_> = (0..65_011).map(|i| (i / 8111 + part) % 5 - 2).collect();
+        let ids: Vec<_> = keys.iter().enumerate().map(|(i, &k)| {
+            if k == 2 { (i % 2 * 2) as u8 } else { (i % 4) as u8 }
+        }).collect();
+        vector(&path, "0", Column::Ints(keys.into()));
+        vector(&path, "1", Column::Bytes(ids.into()));
+        vector(&path, "1.off", Column::Ints(vec![0, 0, 1, 1, 3].into()));
+        vector(&path, "1.str", Column::Bytes("aé".as_bytes().to_vec().into()));
+        vector(&path, "2", Column::Shorts((0..65_011).map(|i| (i % 7) as i16).collect()));
+    }
+    let cases = [
+        "SELECT site, COUNT(*), AVG(OCTET_LENGTH(kind)) FROM logs WHERE kind <> '' GROUP BY site ORDER BY 3 DESC",
+        "SELECT SUM(OCTET_LENGTH(kind)), site FROM logs GROUP BY site ORDER BY 2",
+        "SELECT site, SUM(OCTET_LENGTH(kind)), COUNT(*) FROM logs WHERE kind <> '' GROUP BY site HAVING COUNT(*) > 100 ORDER BY 3 LIMIT 2 OFFSET 1",
+        "SELECT other, COUNT(*), AVG(OCTET_LENGTH(kind)) FROM logs GROUP BY other ORDER BY 1",
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = cases.iter().map(|q| plain.query(q).unwrap().rows).collect();
+    Archive::build_index(root).unwrap();
+    let mut db = Archive::open(root, 2 << 20).unwrap();
+    for (i, q) in cases.iter().enumerate() {
+        assert_eq!(db.query(q).unwrap().rows, expected[i], "{q}");
+    }
+    let mut complete = Archive::open(root, 0).unwrap();
+    let query = "SELECT kind FROM logs WHERE site = -2 LIMIT 12";
+    assert_eq!(db.query(query).unwrap().rows, complete.query(query).unwrap().rows);
+}
+
+#[test]
+fn numeric_windows_never_supply_unread_rows_to_later_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 events\n69009 69009\nsite long\nreading long\nstamp long\n").unwrap();
+    for part in 0..2 {
+        let path = root.join(part.to_string());
+        fs::create_dir(&path).unwrap();
+        let sites: Vec<_> = (0..69_009).map(|i| (part * 4 + i / 18_007) as u8).collect();
+        let readings: Vec<_> = (0..69_009).map(|i| 5_000_000_000 + i64::from(part * 69_009 + i)).collect();
+        let stamps: Vec<_> = (0..69_009).map(|i| i - 30_000).collect();
+        vector(&path, "0", Column::Bytes(sites.into()));
+        vector(&path, "1", Column::Longs(readings.into()));
+        vector(&path, "2", Column::Ints(stamps.into()));
+    }
+    let cases = [
+        "SELECT MIN(stamp), SUM(reading) FROM events WHERE site = 2",
+        "SELECT COUNT(*), SUM(reading) FROM events WHERE stamp > 7000 AND site = 2",
+        "SELECT SUM(reading), MAX(stamp) FROM events WHERE site = 3",
+        "SELECT SUM(stamp), MAX(reading) FROM events WHERE site = 0",
+        "SELECT site, COUNT(*) FROM events WHERE reading = 5000020000 AND site = 1 GROUP BY site",
+        "SELECT COUNT(DISTINCT reading), SUM(stamp) FROM events",
+        "SELECT MIN(reading), SUM(stamp), SUM(reading) FROM events WHERE site = 5",
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = cases.iter().map(|q| plain.query(q).unwrap().rows).collect();
+    Archive::build_index(root).unwrap();
+    for capacity in [0, 700_000, 4 << 20] {
+        let mut db = Archive::open(root, capacity).unwrap();
+        for i in (0..cases.len()).chain((0..cases.len()).rev()) {
+            assert_eq!(db.query(cases[i]).unwrap().rows, expected[i], "{}", cases[i]);
+            assert!(db.cached_bytes() <= capacity);
+        }
+    }
+}
+
+#[test]
+fn ordered_seek_retries_a_sparse_prefix_and_keeps_secondary_ties() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 logs\n68001 68001\nstamp long\nlabel text\nseq long\n").unwrap();
+    for part in 0..2 {
+        let path = root.join(part.to_string());
+        fs::create_dir(&path).unwrap();
+        let seq: Vec<i32> = (0..68_001).map(|i| i + part * 68_001).collect();
+        // Only seven rows per block have early timestamps. The first
+        // wave has no qualifying labels and the next one has ties.
+        let stamps: Vec<_> = seq.iter().map(|&i| {
+            if (i - part * 68_001) % 1024 < 7 { i / 1024 } else { 100_000 + i / 7 }
+        }).collect();
+        let ids: Vec<_> = seq.iter().map(|&i| if i < 45_000 { 0 } else { 1 + (i % 3) as u8 }).collect();
+        vector(&path, "0", Column::Ints(stamps.into()));
+        vector(&path, "1", Column::Bytes(ids.into()));
+        vector(&path, "1.off", Column::Ints(vec![0, 0, 1, 2, 3].into()));
+        vector(&path, "1.str", Column::Bytes(b"abc".to_vec().into()));
+        vector(&path, "2", Column::Ints(seq.into()));
+    }
+    let queries = [
+        "SELECT seq, label FROM logs WHERE label <> '' ORDER BY stamp, label DESC LIMIT 9 OFFSET 1",
+        "SELECT seq FROM logs WHERE label = '' ORDER BY stamp DESC, seq LIMIT 7 OFFSET 3",
+        "SELECT seq FROM logs WHERE label <> '' ORDER BY stamp DESC LIMIT 9",
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| plain.query(q).unwrap().rows).collect();
+    Archive::build_index(root).unwrap();
+    for capacity in [0, 4 << 20] {
+        let mut db = Archive::open(root, capacity).unwrap();
+        for (i, query) in queries.iter().enumerate() {
+            assert_eq!(db.query(query).unwrap().rows, expected[i]);
+        }
+    }
+}
+
+#[test]
+fn numeric_bounds_require_whole_qualifying_partitions() {
+    let dir = fixture();
+    Archive::build_index(dir.path()).unwrap();
+    let mut db = Archive::open(dir.path(), 1 << 20).unwrap();
+    let extrema = "SELECT COUNT(*), MIN(qty + 1), MAX(qty - 2) FROM sales";
+    assert_eq!(db.query(extrema).unwrap().rows, vec![vec![N(9), N(-1), N(7)]]);
+    assert_eq!(db.cached_bytes(), 0);
+    assert_eq!(db.query(&format!("{extrema} WHERE ts > 5000")).unwrap().rows, vec![vec![N(0), Null, Null]]);
+    assert_eq!(db.query(&format!("{extrema} WHERE id = 1")).unwrap().rows, vec![vec![N(3), N(-1), N(5)]]);
+    assert_eq!(db.query("SELECT MIN(qty), MAX(qty), SUM(qty) FROM sales").unwrap().rows,
+        vec![vec![N(-2), N(9), decimal(30)]]);
+    assert!(db.query("SELECT MAX(qty + 9223372036854775807) FROM sales").is_err());
+}
+
+#[test]
 fn byte_histograms_keep_first_rows_across_blocks_and_partitions() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

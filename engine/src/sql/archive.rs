@@ -102,6 +102,9 @@ struct Page {
     text: Option<Dictionary>,
     bounds: Option<(i64, i64)>,
     blocks: Vec<(i64, i64)>,
+    // Numeric windows retain original row offsets. Only the specified
+    // interval is populated. A missing range denotes a complete page.
+    window: Option<std::ops::Range<usize>>,
 }
 
 impl Page {
@@ -163,7 +166,7 @@ impl Page {
                 Numbers::Long(xs) => ranges(xs, &mut blocks, simd::minmax_i64),
             }
         });
-        Ok(Self { values, text, bounds, blocks })
+        Ok(Self { values, text, bounds, blocks, window: None })
     }
 }
 
@@ -280,22 +283,42 @@ impl Archive {
     }
 
     fn fetch_view(&mut self, batches: &mut [Batch], fields: &[usize], parts: &[usize], offsets_only: bool) -> Result<()> {
+        self.fetch_inputs(batches, fields, parts, offsets_only, None)
+    }
+
+    fn fetch_inputs(
+        &mut self, batches: &mut [Batch], fields: &[usize], parts: &[usize], offsets_only: bool,
+        selected: Option<&[Option<Vec<u32>>]>,
+    ) -> Result<()> {
         self.tick = self.tick.wrapping_add(1);
         let mut missing = Vec::new();
         for &part in parts {
             for &col in fields {
                 if batches[part].pages[col].is_some() { continue; }
                 let key = (part, col);
-                if !offsets_only && self.pages.get(&key).is_some_and(|(p, _)|
-                    p.text.as_ref().is_some_and(|d| d.bytes.is_none()))
-                {
+                let window = selected.and_then(|s| {
+                    let index = self.index.as_ref()?;
+                    if self.columns[col].1 || index.columns[col] & index::BLOCKS == 0 { return None; }
+                    let rows = s[part].as_deref()?;
+                    // Filtering retains source order. A later predicate
+                    // can only reduce the range, never widen it.
+                    debug_assert!(rows.is_sorted());
+                    let span = *rows.first()? as usize..*rows.last()? as usize + 1;
+                    (span.len() * 2 <= self.rows[part]).then_some(span)
+                });
+                if self.pages.get(&key).is_some_and(|(p, _)| {
+                    (!offsets_only && p.text.as_ref().is_some_and(|d| d.bytes.is_none()))
+                        || p.window.as_ref().is_some_and(|old| {
+                            window.as_ref().is_none_or(|w| w.start < old.start || w.end > old.end)
+                        })
+                }) {
                     self.used -= self.pages.remove(&key).unwrap().0.size();
                 }
                 if let Some((page, age)) = self.pages.get_mut(&key) {
                     *age = self.tick;
                     batches[part].pages[col] = Some(page.clone());
                 } else {
-                    missing.push((part, col));
+                    missing.push((key, window));
                 }
             }
         }
@@ -306,13 +329,17 @@ impl Archive {
             let next = AtomicUsize::new(0);
             let mut pages = pool::collect_parallel(wave.len(), |_| {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                let (p, c) = wave[i];
+                let ((p, c), ref window) = wave[i];
                 let path = self.root.join(p.to_string()).join(c.to_string());
+                if let Some(range) = window {
+                    let bounds = self.index.as_ref().unwrap().ranges[c][p];
+                    return (i, Page::window(&path, self.rows[p], range.clone(), bounds));
+                }
                 (i, Page::load(&path, self.rows[p], self.columns[c].1, offsets_only))
             });
             pages.sort_unstable_by_key(|v| v.0);
             for (i, page) in pages {
-                let key = wave[i];
+                let key = wave[i].0;
                 let page = Arc::new(page?);
                 let bytes = page.size();
                 batches[key.0].pages[key.1] = Some(page.clone());

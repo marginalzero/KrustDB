@@ -189,7 +189,7 @@ impl Archive {
         } else {
             // Never fetch pruned partitions or encode most of a column for
             // a selective scan. The general hash path handles sparse inputs.
-            if !dense || batches.iter().any(|b| b.pages[col].is_none()) { return; }
+            if !dense || batches.iter().any(|b| b.pages[col].as_ref().is_none_or(|p| p.window.is_some())) { return; }
             let codes = if self.columns[col].1 {
                 Codes::strings(batches, col)
             } else {

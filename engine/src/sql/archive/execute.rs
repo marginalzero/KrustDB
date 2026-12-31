@@ -135,7 +135,7 @@ fn filter_blocks(len: usize, rows: Option<Vec<u32>>, bounds: Option<(&Page, &Tes
     // A retained selection no longer occupies consecutive physical blocks.
     let bounds = bounds.filter(|(page, _)| rows.is_none() && !page.blocks.is_empty());
     let size = rows.as_ref().map_or(len, Vec::len);
-    if size < 32_768 && let Some(mut rows) = rows {
+    if size < 131_072 && let Some(mut rows) = rows {
         let mut n = 0;
         for i in 0..rows.len() {
             let id = rows[i];
@@ -214,13 +214,32 @@ fn select(page: &Page, len: usize, rows: Option<Vec<u32>>, test: &Test) -> Vec<u
         }
     }
     let xs = &page.values;
+    // A selection is strictly increasing. Matching endpoints and length
+    // prove that it is contiguous, so the next comparison can still use
+    // the same vectorized scan as an unfiltered input.
+    if let Test::Compare(op, v) = test {
+        let span = match &rows {
+            None => Some(0..len),
+            Some(r) if r.len() >= 8192 && (r[r.len() - 1] - r[0]) as usize + 1 == r.len() => {
+                Some(r[0] as usize..r[0] as usize + r.len())
+            }
+            _ => None,
+        };
+        if let Some(span) = span {
+            let bounds = (span.start == 0).then_some((page, test));
+            return filter_dense(span.len(), bounds, |r, out| {
+                let at = span.start + r.start;
+                let range = at..span.start + r.end;
+                match xs {
+                    Numbers::Byte(a) => simd::filter_cmp_u8(&a[range], at as u32, *op, *v, out),
+                    Numbers::Short(a) => simd::filter_cmp_i16(&a[range], at as u32, *op, *v, out),
+                    Numbers::Int(a) => simd::filter_cmp_i32(&a[range], at as u32, *op, *v, out),
+                    Numbers::Long(a) => simd::filter_cmp_i64(&a[range], at as u32, *op, *v, out),
+                }
+            });
+        }
+    }
     match test {
-        Test::Compare(op, v) if rows.is_none() => match xs {
-            Numbers::Byte(a) => filter_dense(a.len(), Some((page, test)), |r, out| simd::filter_cmp_u8(&a[r.clone()], r.start as u32, *op, *v, out)),
-            Numbers::Short(a) => filter_dense(a.len(), Some((page, test)), |r, out| simd::filter_cmp_i16(&a[r.clone()], r.start as u32, *op, *v, out)),
-            Numbers::Int(a) => filter_dense(a.len(), Some((page, test)), |r, out| simd::filter_cmp_i32(&a[r.clone()], r.start as u32, *op, *v, out)),
-            Numbers::Long(a) => filter_dense(a.len(), Some((page, test)), |r, out| simd::filter_cmp_i64(&a[r.clone()], r.start as u32, *op, *v, out)),
-        },
         Test::Compare(op, v) => match xs {
             Numbers::Byte(a) => numeric(&a[..], rows, page, *op, *v),
             Numbers::Short(a) => numeric(&a[..], rows, page, *op, *v),
@@ -420,13 +439,17 @@ fn prepare(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Ve
         }));
     }
     let mut filters: Vec<_> = plan.filters.iter().collect();
+    let clustered = plan.aggregate && live.len() < batches.len();
+    let workers = pool::query_threads(0);
     filters.sort_by_key(|&(c, test)| {
         match test {
-            Test::Compare(BinaryOp::Eq, v) if live.len() <= pool::query_threads(0) && i32::try_from(*v).is_err() => 0,
-            Test::Contains(_, false) => 3,
-            Test::Contains(_, true) => 4,
-            _ if store.columns[*c].1 => 2,
-            _ => 1,
+            Test::Compare(BinaryOp::Eq, v) if clustered && i32::try_from(*v).is_ok()
+                && store.index.as_ref().is_some_and(|index| index.ranges[*c].iter().any(|&bounds| range_test(bounds, test) == Some(false))) => 0,
+            Test::Compare(BinaryOp::Eq, v) if live.len() <= workers && i32::try_from(*v).is_err() => 1,
+            Test::Contains(_, false) => 4,
+            Test::Contains(_, true) => 5,
+            _ if store.columns[*c].1 => 3,
+            _ => 2,
         }
     });
     for &(col, ref test) in filters {
@@ -467,7 +490,7 @@ fn prepare(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Ve
                 Some(keep) => keep,
                 None => { scan.push(p); true }
             });
-            store.fetch(batches, &[col], &scan)?;
+            store.fetch_inputs(batches, &[col], &scan, false, clustered.then_some(&selected))?;
         } else {
             store.fetch_view(batches, &[col], &live, sizes[col])?;
             live.retain(|&p| match constant_test(batches[p].page(col), test) {
@@ -495,8 +518,16 @@ fn prepare(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Ve
     for expr in &plan.keys {
         expr.physical_inputs(&mut key_inputs);
     }
+    // Numeric ranges in a validated index are exact. When all rows of
+    // each surviving partition qualify, an ungrouped extremum can use
+    // those bounds without decoding a column solely for its endpoints.
+    let whole_parts = plan.keys.is_empty() && store.index.is_some()
+        && live.iter().all(|&p| selected[p].is_none());
     let mut measure_inputs = Vec::new();
     for (i, f) in plan.fields.iter().enumerate() {
+        if whole_parts && matches!(f, Field::Min(Scalar::Number(..)) | Field::Max(Scalar::Number(..))) {
+            continue;
+        }
         if (plan.aggregate || plan.order.iter().any(|&(index, _)| index == i))
             && let Some(x) = f.input()
         {
@@ -524,7 +555,7 @@ fn prepare(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Ve
     for &c in &key_inputs {
         if sizes[c] { store.fetch_view(batches, &[c], &live, true)?; }
     }
-    store.fetch(batches, &key_inputs, &live)?;
+    store.fetch_inputs(batches, &key_inputs, &live, false, clustered.then_some(&selected))?;
     let mut jobs = Vec::new();
     let parts = live.len();
     let workers = pool::query_threads(0);
@@ -649,7 +680,7 @@ fn sum(n: usize, total: i128, avg: bool) -> SqlValue {
 
 /// Unfiltered sums over columns with additive constants share the input
 /// reduction. The archive's cardinality bound makes all sums fit in i128.
-fn aggregate(plan: &Plan, batches: &[Batch], jobs: &[Work]) -> Result<Vec<Vec<SqlValue>>> {
+fn aggregate(store: &Archive, plan: &Plan, batches: &[Batch], jobs: &[Work]) -> Result<Vec<Vec<SqlValue>>> {
     let n = jobs.iter().map(|j| j.range.len()).sum::<usize>();
     if plan.having.is_some_and(|(op, v)| !compare(op, n as i64, v)) || plan.skip != 0 || plan.take == 0 {
         return Ok(Vec::new());
@@ -682,11 +713,14 @@ fn aggregate(plan: &Plan, batches: &[Batch], jobs: &[Work]) -> Result<Vec<Vec<Sq
             Field::Min(Scalar::Number(c, delta)) | Field::Max(Scalar::Number(c, delta))
                 if jobs.iter().all(|job| job.rows.is_none()) =>
             {
-                // With no selection vector, all rows in each live partition
-                // contribute. Loading its numeric page already computed both
-                // bounds, even when the scheduler split it into several jobs.
+                // Read each partition's range once even if the scheduler
+                // split it into several jobs. Unindexed pages compute
+                // these exact bounds during decoding.
                 let ranges = jobs.iter().filter(|job| job.range.start == 0)
-                    .map(|job| batches[job.part].page(*c).bounds.expect("numeric page"));
+                    .map(|job| match &store.index {
+                        Some(index) => index.ranges[*c][job.part],
+                        None => batches[job.part].page(*c).bounds.expect("numeric page"),
+                    });
                 let value = if matches!(f, Field::Min(_)) {
                     ranges.map(|(lo, _)| lo).min()
                 } else {
@@ -1387,6 +1421,10 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
         let rows = output_groups(store, plan, vec![groups], plan.skip)?;
         return Ok(SqlResult { fields: plan.metadata.clone(), rows });
     }
+    if let Some(groups) = dense::run_lengths(store, plan, &mut batches)? {
+        let rows = output_groups(store, plan, vec![groups], plan.skip)?;
+        return Ok(SqlResult { fields: plan.metadata.clone(), rows });
+    }
     if !plan.aggregate && let Some(best) = ordered::top(store, plan, &mut batches)? {
         let rows = materialize(store, plan, &mut batches, best)?;
         return Ok(SqlResult { fields: plan.metadata.clone(), rows });
@@ -1416,7 +1454,7 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
         let best = best_rows(plan, &batches, &prep.jobs);
         materialize(store, plan, &mut batches, best)?
     } else if plan.keys.is_empty() {
-        aggregate(plan, &batches, &prep.jobs)?
+        aggregate(store, plan, &batches, &prep.jobs)?
     } else {
         grouped(store, plan, &mut batches, prep)?
     };
@@ -1448,7 +1486,7 @@ mod tests {
     #[test]
     fn identical_tags_still_compare_both_raw_columns() {
         let page = |xs: Vec<i64>| Some(Arc::new(Page {
-            values: Numbers::Long(xs.into()), text: None, bounds: None, blocks: vec![],
+            values: Numbers::Long(xs.into()), text: None, bounds: None, blocks: vec![], window: None,
         }));
         let batches = [Batch {
             len: 4, pages: vec![page(vec![1, 1, 2, 1]), page(vec![7, 8, 7, 7])], codes: vec![None; 2],

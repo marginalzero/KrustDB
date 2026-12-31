@@ -297,5 +297,5 @@ fn matching(page: &Page, (bits, sparse): (&[u64], &[usize]), finder: &Finder<'_>
     if !project { return Ok((keep, None)); }
     offsets[filled..].fill(bytes.len() as i32);
     let text = Dictionary { offsets: offsets.into(), bytes: Some(bytes.into()) };
-    Ok((keep, Some(Page { values: page.values.clone(), text: Some(text), bounds: None, blocks: Vec::new() })))
+    Ok((keep, Some(Page { values: page.values.clone(), text: Some(text), bounds: None, blocks: Vec::new(), window: None })))
 }

@@ -88,7 +88,60 @@ fn number(cell: &[u8]) -> i64 {
     }
 }
 
+impl Page {
+    /// Keep the original row numbers while reading only the blocks
+    /// overlapping a clustered selection. Charge the entire allocation
+    /// to the page cache, including unused space outside the window.
+    pub(in crate::sql::archive) fn window(
+        path: &std::path::Path, rows: usize, window: std::ops::Range<usize>, bounds: (i64, i64),
+    ) -> Result<Self> {
+        let cache = BlockCache::new(0);
+        let mut reader = Vector::new(&cache, path.to_owned());
+        reader.rows = Some(rows);
+        let Some(width @ (4 | 8)) = reader.width()? else {
+            return Self::load(path, rows, false, false);
+        };
+        let start = 16 + window.start * width;
+        let len = window.len() * width;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some((fs, fd, view)) = &mut reader.source {
+            view.prefetch(&cache, fs, *fd, path, std::iter::once(start..start + len))
+                .map_err(|e| e.to_string())?;
+        }
+        let bytes = reader.read(start, len)?;
+        macro_rules! decode {
+            ($ty:ty, $variant:ident) => {{
+                let mut column = vec![0; rows];
+                for (x, &raw) in column[window.clone()].iter_mut().zip(bytes.as_chunks().0) {
+                    *x = <$ty>::from_le_bytes(raw);
+                }
+                super::Numbers::$variant(column.into())
+            }};
+        }
+        let values = if width == 8 { decode!(i64, Long) } else { decode!(i32, Int) };
+        Ok(Self { values, text: None, bounds: Some(bounds), blocks: Vec::new(), window: Some(window) })
+    }
+}
+
 impl Archive {
+    // An index has already validated all the dictionary boundaries.
+    // A nonzero ID in a strictly ordered dictionary cannot be empty.
+    // Other IDs only need two adjacent offsets, never the text payload.
+    pub(super) fn empty_at(&self, row: Row, col: usize) -> Result<Option<bool>> {
+        let Some(index) = &self.index else { return Ok(None); };
+        let path = self.root.join(row.part().to_string()).join(col.to_string());
+        let mut values = Vector::new(&self.blocks, path);
+        values.rows = Some(self.rows[row.part()]);
+        let Some(w) = values.width()? else { return Ok(None); };
+        let id = number(&values.read(16 + row.offset() * w, w)?);
+        if !(0..self.rows[row.part()] as i64).contains(&id) { return Err("invalid dictionary index".into()); }
+        if id > 0 && index.columns[col] & super::super::index::SORTED_TEXT != 0 { return Ok(Some(false)); }
+        let mut offsets = Vector::new(&self.blocks, values.path.with_extension("off"));
+        if offsets.width()? != Some(4) { return Ok(None); }
+        let span = offsets.read(16 + 4 * id as usize, 8)?;
+        Ok(Some(span[..4] == span[4..]))
+    }
+
     pub(super) fn leading_block(&self, row: Row, col: usize) -> Result<Option<Vec<i64>>> {
         let cache = &self.blocks;
         let path = self.root.join(row.part().to_string()).join(col.to_string());
@@ -120,7 +173,7 @@ impl Archive {
         }
         offsets[filled..].fill(bytes.len() as i32);
         let text = super::super::Dictionary { offsets: offsets.into(), bytes: Some(bytes.into()) };
-        Ok(Page { values: page.values.clone(), text: Some(text), bounds: None, blocks: Vec::new() })
+        Ok(Page { values: page.values.clone(), text: Some(text), bounds: None, blocks: Vec::new(), window: None })
     }
 
     fn project(&self, p: usize, c: usize, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) -> Result<()> {

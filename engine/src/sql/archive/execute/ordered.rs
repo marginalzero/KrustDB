@@ -322,7 +322,7 @@ fn text(plan: &Plan, batches: &[Batch], parts: &[usize], col: usize, desc: bool,
 /// order keys. Exclude the whole boundary tie. If fewer than k rows survive,
 /// let the partition scan decide instead of guessing where the page ends.
 fn seek(store: &Archive, plan: &Plan) -> Result<Option<Vec<Row>>> {
-    use crate::sql::{SqlValue, archive::index::{BLOCKS, frames}};
+    use crate::sql::archive::index::{BLOCKS, frames};
     let Some(index) = &store.index else { return Ok(None); };
     let Some(&(key, desc)) = plan.order.first() else { return Ok(None); };
     let Field::Key(Scalar::Number(c, _)) = plan.fields[key] else { return Ok(None); };
@@ -355,6 +355,29 @@ fn seek(store: &Archive, plan: &Plan) -> Result<Option<Vec<Row>>> {
     blocks.truncate(PROBES);
     blocks.retain(|&(v, _)| v < cutoff);
     if blocks.is_empty() { return Ok(None); }
+    // For a short page, try a smaller prefix first. A strict bound
+    // excludes all blocks tied with the boundary. If a filter removes
+    // too many rows, retry with the full probe budget.
+    let early = (cap * 4).max(32);
+    if store.rows.len() > 1 && early < blocks.len() {
+        let first_bound = blocks.select_nth_unstable(early).1.0;
+        let first = &mut blocks[..early];
+        first.sort_unstable();
+        let n = first.partition_point(|&(v, _)| v < first_bound);
+        if n >= early / 2
+            && let Some(rows) = probe(store, plan, c, desc, cap, &first[..n], first_bound)?
+        {
+            return Ok(Some(rows));
+        }
+    }
+    probe(store, plan, c, desc, cap, &blocks, cutoff)
+}
+
+fn probe(
+    store: &Archive, plan: &Plan, c: usize, desc: bool, cap: usize, blocks: &[(i64, Row)], cutoff: i64,
+) -> Result<Option<Vec<Row>>> {
+    use crate::sql::SqlValue;
+    let key = |v: i64| if desc { !v } else { v };
     let mut candidates = Vec::new();
     let probes = pool::collect_parallel(blocks.len(), |i| {
         let start = blocks[i].1;
@@ -383,6 +406,12 @@ fn seek(store: &Archive, plan: &Plan) -> Result<Option<Vec<Row>>> {
     let checked = pool::collect_parallel(candidates.len(), |i| {
         let (k, row) = candidates[i];
         for (col, test) in &plan.filters {
+            if let Test::Text(s, neg) = test && s.is_empty()
+                && let Some(empty) = store.empty_at(row, *col)?
+            {
+                if empty == *neg { return Ok::<_, String>(None); }
+                continue;
+            }
             let pass = match (store.gather(row, *col)?, test) {
                 (SqlValue::BigInt(x), Test::Compare(op, v)) => compare(*op, x, *v),
                 (SqlValue::BigInt(x), Test::In(list, neg)) => list.contains(&x) != *neg,
@@ -391,7 +420,24 @@ fn seek(store: &Archive, plan: &Plan) -> Result<Option<Vec<Row>>> {
             };
             if !pass { return Ok::<_, String>(None); }
         }
+        Ok(Some((k, row)))
+    });
+    let mut hits = checked.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
+    if hits.len() < cap { return Ok(None); }
+    hits.sort_unstable();
+    if plan.order.len() == 1 {
+        return Ok(Some(hits.into_iter().take(cap).map(|(_, row)| row).collect()));
+    }
+    // Secondary keys can matter only for equal primary values. Include
+    // every row tied with the last requested one before fetching them.
+    let last = hits[cap - 1].0;
+    hits.truncate(hits.partition_point(|&(v, _)| v <= last));
+    let ranked = pool::collect_parallel(hits.len(), |i| {
+        let (k, row) = hits[i];
         let mut ties = Vec::new();
+        if (i == 0 || hits[i - 1].0 != k) && (i + 1 == hits.len() || hits[i + 1].0 != k) {
+            return Ok::<_, String>((k, ties, row));
+        }
         for &(j, _) in &plan.order[1..] {
             let Field::Key(Scalar::Number(col, _) | Scalar::Text(col)) = plan.fields[j] else { unreachable!() };
             ties.push(match store.gather(row, col)? {
@@ -400,10 +446,9 @@ fn seek(store: &Archive, plan: &Plan) -> Result<Option<Vec<Row>>> {
                 _ => unreachable!("bound order key"),
             });
         }
-        Ok(Some((k, ties, row)))
+        Ok((k, ties, row))
     });
-    let mut hits = checked.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
-    if hits.len() < cap { return Ok(None); }
+    let mut hits = ranked.into_iter().collect::<Result<Vec<_>>>()?;
     hits.sort_unstable_by(|a, b| {
         a.0.cmp(&b.0).then_with(|| {
             for ((x, y), &(_, rev)) in a.1.iter().zip(&b.1).zip(&plan.order[1..]) {
