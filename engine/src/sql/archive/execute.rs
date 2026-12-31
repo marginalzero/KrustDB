@@ -468,10 +468,12 @@ fn prepare(
     // Prune whole partitions with every available bound before choosing
     // the first input to read. A selective equality on a wide column
     // should not force I/O outside a narrower date or tenant range.
-    if plan.filters.len() > 1 && let Some(index) = &store.index {
-        live.retain(|&p| plan.filters.iter().all(|(c, test)| {
-            store.columns[*c].1 || range_test(index.ranges[*c][p], test) != Some(false)
-        }));
+    if plan.filters.len() > 1 {
+        for (c, test) in &plan.filters {
+            if !store.columns[*c].1 && let Some(bounds) = store.column_ranges(*c) {
+                live.retain(|&p| range_test(bounds[p], test) != Some(false));
+            }
+        }
     }
     let mut filters: Vec<_> = plan.filters.iter().collect();
     let clustered = plan.aggregate && live.len() < batches.len();
@@ -525,8 +527,8 @@ fn prepare(
             continue;
         }
         let mut scan = Vec::new();
-        if !store.columns[col].1 && let Some(index) = &store.index {
-            live.retain(|&p| match range_test(index.ranges[col][p], test) {
+        if !store.columns[col].1 && let Some(bounds) = store.column_ranges(col) {
+            live.retain(|&p| match range_test(bounds[p], test) {
                 Some(keep) => keep,
                 None => { scan.push(p); true }
             });
@@ -1427,22 +1429,34 @@ fn count_comparison(page: &Page, range: Range<usize>, op: BinaryOp, v: i64) -> u
 }
 
 fn count_only(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result<Option<Vec<Vec<SqlValue>>>> {
-    let [(c, Test::Compare(op, v))] = plan.filters.as_slice() else { return Ok(None) };
+    let [(c, test @ Test::Compare(op, v))] = plan.filters.as_slice() else { return Ok(None) };
     if !plan.keys.is_empty() || !plan.fields.iter().all(|f| matches!(f, Field::Count)) {
         return Ok(None);
     }
-    let all: Vec<_> = (0..batches.len()).collect();
-    store.fetch(batches, &[*c], &all)?;
-    let n: usize = if let [b] = batches {
+    // A partition entirely on either side of the predicate contributes
+    // its manifest length or zero. Only ambiguous ranges need a scan.
+    let mut scan: Vec<_> = (0..batches.len()).collect();
+    let mut known = 0;
+    if let Some(bounds) = store.column_ranges(*c) {
+        scan.retain(|&p| match range_test(bounds[p], test) {
+            Some(true) => { known += batches[p].len; false }
+            Some(false) => false,
+            None => true,
+        });
+    }
+    store.fetch(batches, &[*c], &scan)?;
+    let matched: usize = if let [p] = scan.as_slice() {
+        let b = &batches[*p];
         pool::map_chunks(b.len, BLOCK_ROWS, 65_536, pool::query_threads(0), |range| {
             count_comparison(b.page(*c), range, *op, *v)
         }).into_iter().sum()
     } else {
-        pool::collect_parallel(batches.len(), |p| {
-            let b = &batches[p];
+        pool::collect_parallel(scan.len(), |i| {
+            let b = &batches[scan[i]];
             count_comparison(b.page(*c), 0..b.len, *op, *v)
         }).into_iter().sum()
     };
+    let n = known + matched;
     let rows = if plan.skip != 0 || plan.having.is_some_and(|(op, v)| !compare(op, n as i64, v)) {
         Vec::new()
     } else {

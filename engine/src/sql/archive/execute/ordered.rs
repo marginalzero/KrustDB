@@ -18,14 +18,16 @@ fn partitions(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
             c == *col && matches!(t, Test::Text(value, true) if value.is_empty())) => (c, true),
         _ => return Ok(None),
     };
-    let ranges = if let Some(index) = &store.index {
-        &index.ranges[c][..]
-    } else if let Some(entry) = store.ranges.get_mut(&c) {
-        entry.age = store.tick;
-        &entry.bounds[..]
-    } else {
-        return Ok(None);
-    };
+    // A numeric sort normally reads its leading key first. Use the bounds
+    // obtained from that read before opening large substring inputs.
+    if !text && store.index.is_none() && !store.ranges.contains_key(&c)
+        && plan.filters.iter().any(|(_, t)| matches!(t, Test::Contains(..)))
+        && store.rows.iter().sum::<usize>() > BLOCK_ROWS
+    {
+        let parts: Vec<_> = (0..batches.len()).collect();
+        store.fetch(batches, &[c], &parts)?;
+    }
+    let Some(ranges) = store.column_ranges(c) else { return Ok(None); };
     let order = |v: i64| if desc { !v } else { v };
     let mut candidates: Vec<_> = ranges.iter().enumerate()
         .filter(|(_, (lo, hi))| lo <= hi)
@@ -184,7 +186,6 @@ fn subset(store: &mut Archive, plan: &Plan, batches: &mut [Batch], parts: &[usiz
         _ => return Ok(None),
     };
     store.fetch(batches, &[c], parts)?;
-    store.remember_ranges(c, parts, batches.iter().map(|b| b.page(c).bounds.unwrap()));
     // Complementing signed values reverses their order without negating
     // i64::MIN. A constant offset on the primary key cannot change the order.
     let order = |v: i64| if desc { !v } else { v };

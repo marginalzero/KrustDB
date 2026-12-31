@@ -317,6 +317,13 @@ impl Archive {
         self.ranges.insert(col, CachedRanges { bounds, age: self.tick });
     }
 
+    fn column_ranges(&mut self, col: usize) -> Option<&[(i64, i64)]> {
+        if let Some(index) = &self.index { return Some(&index.ranges[col]); }
+        let entry = self.ranges.get_mut(&col)?;
+        entry.age = self.tick;
+        Some(&entry.bounds)
+    }
+
     fn fetch(&mut self, batches: &mut [Batch], fields: &[usize], parts: &[usize]) -> Result<()> {
         self.fetch_view(batches, fields, parts, false)
     }
@@ -384,6 +391,15 @@ impl Archive {
                 batches[key.0].pages[key.1] = Some(page.clone());
                 if self.reserve(bytes) {
                     self.pages.insert(key, (page, self.tick));
+                }
+            }
+        }
+        // Complete numeric pages compute exact bounds during decoding.
+        // They can outlive the payloads, even with a small input cache.
+        if self.index.is_none() && parts.len() == batches.len() {
+            for &c in fields {
+                if !self.columns[c].1 {
+                    self.remember_ranges(c, parts, batches.iter().map(|b| b.page(c).bounds.unwrap()));
                 }
             }
         }

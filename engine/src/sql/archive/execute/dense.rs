@@ -59,8 +59,7 @@ pub(super) fn filtered_counts<'a>(
         return Ok(None);
     }
     let mut live: Vec<_> = (0..batches.len()).collect();
-    if let Some(index) = &store.index {
-        let bounds = &index.ranges[*col];
+    if let Some(bounds) = store.column_ranges(*col) {
         live.retain(|&p| super::range_test(bounds[p], &plan.filters[0].1) != Some(false));
         if live.iter().any(|&p| bounds[p].0 < 0 || bounds[p].1 > 255) { return Ok(None); }
     }

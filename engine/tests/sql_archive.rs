@@ -721,6 +721,38 @@ fn narrow_integer_codes_skip_gaps_and_unify_separate_local_ranges() {
 }
 
 #[test]
+fn small_cache_keeps_numeric_bounds_for_different_predicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 events\n1024 1024 1024\nseq long\nqty long\n").unwrap();
+    for p in 0..3 {
+        let part = root.join(p.to_string());
+        fs::create_dir(&part).unwrap();
+        let rows = (0..1024).map(|i| p * 1024 + i).collect::<Vec<i32>>();
+        vector(&part, "0", Column::Ints(rows.into()));
+        vector(&part, "1", Column::Bytes(vec![(p + 1) as u8; 1024].into()));
+    }
+    let mut db = Archive::open(root, 48).unwrap();
+    let count = |db: &mut Archive, pred: &str| {
+        db.query(&format!("SELECT COUNT(*) FROM events WHERE {pred}")).unwrap().rows[0][0].clone()
+    };
+    assert_eq!(count(&mut db, "seq <= 2050"), N(2051));
+    assert_eq!(db.cached_bytes(), 48);
+    assert_eq!(count(&mut db, "seq > 1023 AND seq < 2048"), N(1024));
+    assert_eq!(count(&mut db, "seq IN (4, 3023, 4095)"), N(2));
+    assert_eq!(count(&mut db, "seq <> 1000"), N(3071));
+    // Force any attempted access to this excluded input to fail.
+    fs::remove_file(root.join("0/0")).unwrap();
+    assert_eq!(count(&mut db, "seq >= 1024"), N(2048));
+    let r = db.query("SELECT SUM(qty) FROM events WHERE qty > 1 AND seq >= 2044").unwrap();
+    assert_eq!(r.rows, vec![vec![decimal(3080)]]);
+    assert!(db.cached_bytes() <= 48);
+    db.clear();
+    assert_eq!(db.cached_bytes(), 0);
+    assert!(db.query("SELECT COUNT(*) FROM events WHERE seq >= 1024").is_err());
+}
+
+#[test]
 fn unindexed_order_bounds_survive_direction_changes_ties_and_eviction() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

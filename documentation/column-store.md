@@ -61,4 +61,6 @@ The default decoded-input cache is 512 MiB per handle. Set `KRUSTDB_COLUMN_CACHE
 
 Even without a `scan/` directory, a handle can retain the per-row equality codes it builds for a column. Later queries can reuse them for grouping and distinct counts within the same cache budget. The reader evaluates filters and aggregates on each request. Worker scratch space and filtered text projections are local to the current query.
 
-A complete scan of a sort column can also retain partition bounds in that budget. A later ordered read can skip a partition only when its best possible key cannot enter the requested page. Text bounds cover nonempty strings and use the first eight bytes. The reader checks tied prefixes against the full strings and preserves input order for equal keys. These bounds stay in memory and are discarded by `clear()`.
+A complete numeric scan can also retain partition bounds in that budget. Later filters can skip partitions outside the requested range. A filtered count can use a partition's row count when its bounds prove that every row qualifies.
+
+An ordered read can skip a partition only when its best possible key cannot enter the requested page. A complete dictionary sort can retain bounds for nonempty strings using the first eight bytes. The reader checks tied prefixes against the full strings and preserves input order for equal keys. These bounds stay in memory and are discarded by `clear()`.
