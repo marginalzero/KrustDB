@@ -25,9 +25,15 @@ pub struct Archive {
     block_budget: usize,
     pages: HashMap<(usize, usize), (Arc<Page>, u64)>,
     codes: HashMap<usize, (Arc<codes::Codes>, u64)>,
+    ranges: HashMap<usize, CachedRanges>,
     tick: u64,
     capacity: usize,
     used: usize,
+}
+
+struct CachedRanges {
+    bounds: Box<[(i64, i64)]>,
+    age: u64,
 }
 
 #[derive(Clone)]
@@ -224,6 +230,7 @@ impl Archive {
         let block_budget = if index.is_some() { (cache_bytes / 5).min(256 << 20) } else { 0 };
         Ok(Self {
             root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
+            ranges: HashMap::new(),
             blocks: BlockCache::new(block_budget), block_budget,
             capacity: cache_bytes - block_budget, used: 0, tick: 0,
         })
@@ -263,6 +270,7 @@ impl Archive {
     pub fn clear(&mut self) {
         self.pages.clear();
         self.codes.clear();
+        self.ranges.clear();
         self.blocks = BlockCache::new(self.block_budget);
         self.used = 0;
     }
@@ -282,7 +290,10 @@ impl Archive {
         while self.used > self.capacity - bytes {
             let page = self.pages.iter().map(|(&k, (_, t))| (*t, k)).min();
             let codes = self.codes.iter().map(|(&k, (_, t))| (*t, k)).min();
-            if let Some((t, old)) = page && codes.is_none_or(|(age, _)| t <= age) {
+            let ranges = self.ranges.iter().map(|(&k, v)| (v.age, k)).min();
+            if let Some((t, old)) = ranges && page.is_none_or(|(age, _)| t < age) && codes.is_none_or(|(age, _)| t < age) {
+                self.used -= size_of_val(&*self.ranges.remove(&old).unwrap().bounds);
+            } else if let Some((t, old)) = page && codes.is_none_or(|(age, _)| t <= age) {
                 self.used -= self.pages.remove(&old).unwrap().0.size();
             } else if let Some((_, old)) = codes {
                 self.used -= self.codes.remove(&old).unwrap().0.size();
@@ -290,6 +301,20 @@ impl Archive {
         }
         self.used += bytes;
         true
+    }
+
+    // Only admit complete, physical-order zone maps. Later ordered probes
+    // may touch a subset or visit partitions in a different order.
+    fn remember_ranges(&mut self, col: usize, parts: &[usize], bounds: impl ExactSizeIterator<Item = (i64, i64)>) {
+        if self.index.is_some() || parts.len() < 2 || parts.len() != self.rows.len()
+            || self.ranges.contains_key(&col) || !parts.iter().copied().eq(0..parts.len())
+            || !self.reserve(parts.len() * size_of::<(i64, i64)>())
+        {
+            return;
+        }
+        debug_assert_eq!(bounds.len(), parts.len());
+        let bounds = bounds.collect();
+        self.ranges.insert(col, CachedRanges { bounds, age: self.tick });
     }
 
     fn fetch(&mut self, batches: &mut [Batch], fields: &[usize], parts: &[usize]) -> Result<()> {

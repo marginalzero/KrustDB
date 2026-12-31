@@ -9,7 +9,6 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 /// After each wave the kth row proves which partitions can be discarded.
 /// Keep equal bounds for secondary keys and for approximate text prefixes.
 fn partitions(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result<Option<Vec<Row>>> {
-    let Some(index) = &store.index else { return Ok(None); };
     let Some(&(field, desc)) = plan.order.first() else { return Ok(None); };
     let cap = plan.skip.saturating_add(plan.take);
     if batches.len() < 2 || !(1..=4096).contains(&cap) { return Ok(None); }
@@ -19,8 +18,16 @@ fn partitions(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
             c == *col && matches!(t, Test::Text(value, true) if value.is_empty())) => (c, true),
         _ => return Ok(None),
     };
+    let ranges = if let Some(index) = &store.index {
+        &index.ranges[c][..]
+    } else if let Some(entry) = store.ranges.get_mut(&c) {
+        entry.age = store.tick;
+        &entry.bounds[..]
+    } else {
+        return Ok(None);
+    };
     let order = |v: i64| if desc { !v } else { v };
-    let mut candidates: Vec<_> = index.ranges[c].iter().enumerate()
+    let mut candidates: Vec<_> = ranges.iter().enumerate()
         .filter(|(_, (lo, hi))| lo <= hi)
         .map(|(p, &(lo, hi))| (order(if desc { hi } else { lo }), p)).collect();
     candidates.sort_unstable();
@@ -171,12 +178,13 @@ fn subset(store: &mut Archive, plan: &Plan, batches: &mut [Batch], parts: &[usiz
                 return sorted_text(store, plan, batches, parts, c, desc, cap).map(Some);
             }
             store.fetch(batches, &[c], parts)?;
-            return Ok(text(plan, batches, parts, c, desc, cap));
+            return Ok(text(store, plan, batches, parts, c, desc, cap));
         }
         Field::Key(Scalar::Number(c, _)) => c,
         _ => return Ok(None),
     };
     store.fetch(batches, &[c], parts)?;
+    store.remember_ranges(c, parts, batches.iter().map(|b| b.page(c).bounds.unwrap()));
     // Complementing signed values reverses their order without negating
     // i64::MIN. A constant offset on the primary key cannot change the order.
     let order = |v: i64| if desc { !v } else { v };
@@ -245,7 +253,10 @@ fn subset(store: &mut Archive, plan: &Plan, batches: &mut [Batch], parts: &[usiz
 /// Rank eligible dictionary values first. The kth such value is a safe
 /// cutoff if it yields k actual rows. Collect all boundary ties by code
 /// and compare their row positions, even for duplicate dictionary values.
-fn text(plan: &Plan, batches: &[Batch], parts: &[usize], col: usize, desc: bool, cap: usize) -> Option<Vec<Row>> {
+fn text(
+    store: &mut Archive, plan: &Plan, batches: &[Batch], parts: &[usize], col: usize, desc: bool, cap: usize,
+) -> Option<Vec<Row>> {
+    use crate::sql::archive::index::text_prefix;
     let keep = |bytes: &[u8]| plan.filters.iter().all(|(_, test)| {
         let Test::Text(value, neg) = test else { unreachable!() };
         (bytes == value) != *neg
@@ -256,25 +267,36 @@ fn text(plan: &Plan, batches: &[Batch], parts: &[usize], col: usize, desc: bool,
         let dict = batches[p].page(col).text.as_ref().unwrap();
         let mut candidates = Vec::with_capacity(cap * 2);
         let mut worst = None;
+        let mut bounds = (i64::MAX, i64::MIN);
         for id in 0..dict.len() {
             let s = dict.get(id);
-            if worst.is_some_and(|w| !cmp(&s, &w).is_lt()) || !keep(s) { continue; }
+            // Bound all nonempty spellings before applying any filters.
+            // Compare full strings on a prefix tie, including embedded zeros.
+            let key = text_prefix(s);
+            if !s.is_empty() {
+                bounds.0 = bounds.0.min(key);
+                bounds.1 = bounds.1.max(key);
+            }
+            if worst.is_some_and(|w| if desc { (key, s) <= w } else { (key, s) >= w }) { continue; }
+            if !keep(s) { continue; }
             candidates.push(s);
             if candidates.len() == cap * 2 {
-                worst = Some(*candidates.select_nth_unstable_by(cap - 1, cmp).1);
+                let w = *candidates.select_nth_unstable_by(cap - 1, cmp).1;
+                worst = Some((text_prefix(w), w));
                 candidates.truncate(cap);
             }
         }
         take_best(&mut candidates, cap, cmp);
-        candidates
+        (candidates, bounds)
     });
-    let mut all: Vec<_> = partial.iter().flatten().copied().collect();
+    store.remember_ranges(col, parts, partial.iter().map(|p| p.1));
+    let mut all: Vec<_> = partial.iter().flat_map(|p| &p.0).copied().collect();
     if all.is_empty() { return Some(Vec::new()); }
     let k = cap.min(all.len()) - 1;
     let cutoff = *all.select_nth_unstable_by(k, cmp).1;
     let better = |&a: &Row, &b: &Row| row_order(plan, batches, a, b);
     let winners = pool::collect_parallel(parts.len(), |part| {
-        if partial[part].iter().all(|s| cmp(s, &cutoff).is_gt()) { return Vec::new(); }
+        if partial[part].0.iter().all(|s| cmp(s, &cutoff).is_gt()) { return Vec::new(); }
         let p = parts[part];
         let page = batches[p].page(col);
         let dict = page.text.as_ref().unwrap();

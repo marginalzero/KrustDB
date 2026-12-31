@@ -45,9 +45,9 @@ impl Index {
 
 // Zero padding preserves weak byte ordering. A prefix tie is inconclusive.
 pub(super) fn text_prefix(s: &[u8]) -> i64 {
+    if let Some(first) = s.first_chunk::<8>() { return i64::from_be_bytes(*first) ^ i64::MIN; }
     let mut bytes = [0; 8];
-    let n = s.len().min(8);
-    bytes[..n].copy_from_slice(&s[..n]);
+    bytes[..s.len()].copy_from_slice(s);
     i64::from_be_bytes(bytes) ^ i64::MIN
 }
 

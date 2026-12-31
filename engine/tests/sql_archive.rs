@@ -721,6 +721,52 @@ fn narrow_integer_codes_skip_gaps_and_unify_separate_local_ranges() {
 }
 
 #[test]
+fn unindexed_order_bounds_survive_direction_changes_ties_and_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sizes = ["257"; 16].join(" ");
+    fs::write(root.join("columns"), format!("KrustColumns1 data\n{sizes}\nid long\nlabel text\n")).unwrap();
+    for p in 0..16 {
+        let part = root.join(p.to_string());
+        fs::create_dir(&part).unwrap();
+        let ids = (p * 257..(p + 1) * 257).collect::<Vec<i32>>();
+        vector(&part, "0", Column::Ints(ids.into()));
+        // The last partition wins an eight-byte prefix tie. Include an
+        // all-empty dictionary and two physical IDs with identical bytes.
+        let word = if p == 0 { String::new() } else { format!("abcdefgh{:02}", 16 - p) };
+        let n = word.len() as i32;
+        let codes = (0..257).map(|i| (i % 3) as u8).collect::<Vec<_>>();
+        vector(&part, "1", Column::Bytes(codes.into()));
+        vector(&part, "1.off", Column::Ints(vec![0, n, 2 * n, 2 * n].into()));
+        vector(&part, "1.str", Column::Bytes(word.repeat(2).into_bytes().into()));
+    }
+    let queries = [
+        "SELECT id,label FROM data WHERE label <> '' ORDER BY label LIMIT 8",
+        "SELECT id,label FROM data WHERE label <> '' ORDER BY label DESC LIMIT 15 OFFSET 4",
+        "SELECT id FROM data WHERE label <> '' AND id >= 808 ORDER BY label,id DESC LIMIT 7",
+        "SELECT id FROM data ORDER BY label LIMIT 5",
+        "SELECT label FROM data ORDER BY id LIMIT 4",
+        "SELECT id FROM data WHERE label <> '' ORDER BY id + 8 DESC LIMIT 12 OFFSET 1",
+        "SELECT label,id FROM data WHERE label <> '' ORDER BY label DESC,id LIMIT 7",
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|sql| plain.query(sql).unwrap()).collect();
+    assert_eq!(expected[0].rows[0], vec![N(3855), text("abcdefgh01")]);
+    assert_eq!(expected[3].rows[0], vec![N(0)]);
+    assert_eq!(plain.cached_bytes(), 0);
+    for budget in [255, 384, 1024, 8192, 1 << 20] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for i in [0, 1, 2, 3, 4, 5, 6, 0, 4, 0, 1] {
+            assert_eq!(db.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(db.cached_bytes() <= budget);
+        }
+        db.clear();
+        assert_eq!(db.cached_bytes(), 0);
+    }
+    assert!(!root.join("scan").exists());
+}
+
+#[test]
 fn ordered_dictionary_ids_are_local_and_ties_preserve_input_order() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
