@@ -521,15 +521,37 @@ fn paired_totals<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Cod
     let partial = pool::collect_parallel(threads, |t| {
         let mut bins = vec![(Bin::default(), 0i64, 0i64); ids.len];
         for j in jobs[t..].iter().step_by(threads) {
+            // The guard above excludes 64-bit inputs. Dispatch both
+            // physical widths once per job so all inputs are slices.
+            fn add<A: Copy + Into<i64>, B: Copy + Into<i64>>(
+                j: &Work, codes: &[u32], bins: &mut [(Bin, i64, i64)], a: &[A], b: &[B],
+            ) {
+                j.visit_codes(codes, |row, group| {
+                    let i = row.offset();
+                    let (bin, left, right) = &mut bins[group as usize];
+                    bin.add(row);
+                    *left += a[i].into();
+                    *right += b[i].into();
+                });
+            }
             let codes = &ids.ids[j.part];
             let x = &batches[j.part].page(a).values;
             let y = &batches[j.part].page(b).values;
-            for row in j.iter() {
-                let i = row.offset();
-                let (bin, left, right) = &mut bins[codes[i] as usize];
-                bin.add(row);
-                *left += x.get(i);
-                *right += y.get(i);
+            macro_rules! second {
+                ($a:expr) => {
+                    match y {
+                        Numbers::Byte(v) => add(j, codes, &mut bins, &$a[..], &v[..]),
+                        Numbers::Short(v) => add(j, codes, &mut bins, &$a[..], &v[..]),
+                        Numbers::Int(v) => add(j, codes, &mut bins, &$a[..], &v[..]),
+                        Numbers::Long(_) => unreachable!(),
+                    }
+                };
+            }
+            match x {
+                Numbers::Byte(v) => second!(v),
+                Numbers::Short(v) => second!(v),
+                Numbers::Int(v) => second!(v),
+                Numbers::Long(_) => unreachable!(),
             }
         }
         bins

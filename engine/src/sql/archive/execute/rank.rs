@@ -56,9 +56,16 @@ fn mostly_unique(plan: &Plan, batches: &[Batch], parts: &Partitioned<impl Stored
     if !(8192..=524_288).contains(&n) || parts.exact || !plan.keys.iter().all(|key| matches!(key, Scalar::Number(..) | Scalar::Code(..))) {
         return None;
     }
-    // The partitioner uses low bits. Probe with higher bits so one
-    // partition can still address the whole array. Keep the table L2-resident.
-    let words = (n / 8).max(64).next_power_of_two();
+    // The partitioner uses low bits. The next bits address a bounded
+    // bitmap, trading up to 1 MiB per worker for fewer false repetitions.
+    let workers = parts.slots.min(pool::query_threads(0));
+    let preferred = (n / 2).next_power_of_two().min(65_536);
+    let words = if crate::memory::fits_scratch(preferred * size_of::<(u64, u64)>() * workers) {
+        preferred
+    } else {
+        // A smaller filter is still exact and avoids a full group table.
+        (n / 8).next_power_of_two()
+    };
     let mut flags = vec![(0u64, 0u64); words];
     let bucket = |hash: u64| ((hash >> 22) as usize & (words - 1), 1u64 << ((hash >> 16) & 63));
     let mut duplicates = 0;
@@ -188,7 +195,11 @@ fn can_gather_deferred(store: &Archive, plan: &Plan, deferred: &[usize]) -> bool
 fn exact_groups(parts: &Partitioned<impl Stored>, slot: usize) -> Vec<Entry> {
     let n = parts.len(slot);
     if n == 0 { return Vec::new(); }
-    let mut cap = n.clamp(128, 16_384).next_power_of_two();
+    // Start closer to the observed partition size to avoid redistributing
+    // a full table. Keep the smaller start for constrained workspaces.
+    let workers = parts.slots.min(pool::query_threads(0));
+    let limit = if crate::memory::fits_scratch(workers * (1 << 20)) { 65_536 } else { 16_384 };
+    let mut cap = n.clamp(128, limit).next_power_of_two();
     let mut table = vec![Entry { hash: 0, row: Row::default(), weight: 0 }; cap];
     let mut mask = cap - 1;
     let mut used = 0usize;
@@ -357,12 +368,16 @@ pub(super) fn counts<'a>(
     Ok(Some(reduce(plan, batches, replay.entries(plan, batches, parts), n, parts.exact)))
 }
 
+fn packed_width(rows: usize) -> usize {
+    rows.div_ceil(20).clamp(131_072, 4_194_304).next_power_of_two()
+}
+
 // A component can be frequent while each combination is rare. For
 // wider packed keys count buckets of the complete tuple instead. A byte
 // per bucket bounds the working set. Every saturated bucket must survive
 // the cutoff, so an omitted bucket's byte is always its exact row count.
 fn packed_candidates(packed: &Packed<'_>, batches: &[Batch], jobs: &[Work], n: usize) -> Option<(Vec<Work>, u32)> {
-    let width = n.div_ceil(20).clamp(131_072, 4_194_304).next_power_of_two();
+    let width = packed_width(n);
     let threads = pool::query_threads(0).min(jobs.len()).min((64 << 20) / width);
     let bytes = width.saturating_mul(threads);
     if !crate::memory::fits_scratch(bytes) { return None; }
@@ -434,29 +449,39 @@ pub(super) fn narrow<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], job
     let n: usize = jobs.iter().map(|j| j.range.len()).sum();
     let ids = keys.iter().filter_map(|key| codes(key, batches)).max_by_key(|c| c.len)?;
     if n < 1_000_000 || ids.len < 65_536 { return None; }
-    let (subset, threshold) = if by_frequency && keys.len() >= 3 && let Some(packed) = Packed::build(keys, batches) {
-        packed_candidates(&packed, batches, jobs, n)?
-    } else {
-        component_candidates(ids, jobs, n, k, by_distinct)?
+    let verify = |(subset, threshold): (Vec<Work>, u32)| {
+        if subset.iter().map(|j| j.range.len()).sum::<usize>() > n / 2 { return None; }
+        let parts = partition(keys, batches, &subset, None, by_frequency);
+        let best = if by_distinct {
+            let winners = pool::collect_parallel(parts.slots, |slot| {
+                reduce(plan, batches, parts.entries(slot), parts.len(slot), parts.exact)
+            });
+            let mut best: Vec<_> = winners.into_iter().flatten().collect();
+            take_best(&mut best, k, |a, b| {
+                b.values[index].compare(a.values[index]).then(a.row.cmp(&b.row))
+            });
+            best
+        } else {
+            let entries = best_counts(plan, batches, &parts, true, k, 0);
+            reduce(plan, batches, entries.into_iter(), k, parts.exact)
+        };
+        (best.len() == k && best.iter().all(|row| {
+            matches!(row.values[index], Metric::Cell(Cell::Number(n)) if n > i128::from(threshold))
+        })).then_some(best)
     };
-    if subset.iter().map(|j| j.range.len()).sum::<usize>() > n / 2 { return None; }
-    let parts = partition(keys, batches, &subset, None, by_frequency);
-    let best = if by_distinct {
-        let winners = pool::collect_parallel(parts.slots, |slot| {
-            reduce(plan, batches, parts.entries(slot), parts.len(slot), parts.exact)
-        });
-        let mut best: Vec<_> = winners.into_iter().flatten().collect();
-        take_best(&mut best, k, |a, b| {
-            b.values[index].compare(a.values[index]).then(a.row.cmp(&b.row))
-        });
-        best
+    if by_frequency && keys.len() >= 3 && let Some(packed) = Packed::build(keys, batches) {
+        // Once the full-key histogram exceeds a MiB per worker, first
+        // try the cheaper single-column scan. Highly skewed groups can
+        // already be proved there. Inconclusive bounds never drop ties.
+        if packed_width(n) > 1 << 20
+            && let Some(best) = component_candidates(ids, jobs, n, k, false).and_then(verify)
+        {
+            return Some(best);
+        }
+        packed_candidates(&packed, batches, jobs, n).and_then(verify)
     } else {
-        let entries = best_counts(plan, batches, &parts, true, k, 0);
-        reduce(plan, batches, entries.into_iter(), k, parts.exact)
-    };
-    (best.len() == k && best.iter().all(|row| {
-        matches!(row.values[index], Metric::Cell(Cell::Number(n)) if n > i128::from(threshold))
-    })).then_some(best)
+        component_candidates(ids, jobs, n, k, by_distinct).and_then(verify)
+    }
 }
 
 #[cfg(test)]

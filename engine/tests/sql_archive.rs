@@ -370,6 +370,43 @@ fn conditional_keys_synthesize_empty_and_decode_long_pages_after_offset() {
 }
 
 #[test]
+fn wide_pair_ranking_retains_rare_duplicates_and_earliest_singletons() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 65_536usize;
+    fs::write(root.join("columns"), format!("KrustColumns1 events\n{n}\na long\nb long\nv long\n")).unwrap();
+    let part = root.join("0");
+    fs::create_dir(&part).unwrap();
+    let mut a: Vec<_> = (0..n as i64).collect();
+    let mut b: Vec<u8> = (0..n).map(|i| (i % 17) as u8).collect();
+    a[0] = i64::MIN;
+    a[1] = i64::MAX;
+    for (i, original) in [(32_700, 17), (50_001, 23), (65_532, 17)] {
+        a[i] = a[original];
+        b[i] = b[original];
+    }
+    a[60_000] = 17; // same first component, different second component
+    vector(&part, "0", Column::Longs(a.into()));
+    vector(&part, "1", Column::Bytes(b.into()));
+    vector(&part, "2", Column::Ints((0..n as i32).collect()));
+    let query = "SELECT a,b,COUNT(*) AS n,SUM(v) FROM events GROUP BY a,b ORDER BY n DESC LIMIT 4";
+    let want = vec![
+        vec![N(17), N(0), N(3), decimal(17 + 32_700 + 65_532)],
+        vec![N(23), N(6), N(2), decimal(23 + 50_001)],
+        vec![N(i64::MIN), N(0), N(1), decimal(0)],
+        vec![N(i64::MAX), N(1), N(1), decimal(1)],
+    ];
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        for budget in [0, 1 << 20] {
+            let mut db = Archive::open(root, budget).unwrap();
+            assert_eq!(db.query(query).unwrap().rows, want);
+            assert_eq!(db.query(&format!("{query} OFFSET 1")).unwrap().rows[..3], want[1..]);
+        }
+    }
+}
+
+#[test]
 fn narrow_integer_codes_skip_gaps_and_unify_separate_local_ranges() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
