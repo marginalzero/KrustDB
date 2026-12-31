@@ -418,15 +418,24 @@ fn streamed_plain_range_stays_on_open_generation_and_limits_chunk_size() {
 
 #[test]
 fn large_zstd_mappings_check_raw_blocks_tails_and_late_corruption() {
+    verify_large_mapping(Codec::Zstd);
+}
+
+#[test]
+fn large_lz4_mappings_check_raw_blocks_tails_and_late_corruption() {
+    verify_large_mapping(Codec::Lz4);
+}
+
+fn verify_large_mapping(codec: Codec) {
     let mut disk = SimFs::new();
-    let path = Path::new("large.zstd");
+    let path = Path::new("large.column");
     let mut plain = vec![0u8; (2 << 20) + 12345];
     let mut rng = fastrand::Rng::with_seed(147);
     rng.fill(&mut plain[..1 << 17]);
     for i in (1 << 17..plain.len()).step_by(73) {
         plain[i] = i as u8;
     }
-    let mut bytes = encoded::encode(&plain, &options(17, Codec::Zstd, 1), None).unwrap();
+    let mut bytes = encoded::encode(&plain, &options(17, codec, 1), None).unwrap();
     publish(&mut disk, path, &bytes).unwrap();
     let mapped = encoded::map(&mut disk, path, None).unwrap();
     assert_eq!(mapped.bytes(), plain);
@@ -438,7 +447,12 @@ fn large_zstd_mappings_check_raw_blocks_tails_and_late_corruption() {
         let pos = directory + 8 * i;
         start += u32::from_le_bytes(bytes[pos..pos+4].try_into().unwrap()) as usize;
     }
-    bytes[start] ^= 1;
+    if codec == Codec::Lz4 {
+        // LZ4 has no magic. An all-zero frame starts with an invalid back-reference.
+        bytes[start..directory - 32].fill(0);
+    } else {
+        bytes[start] ^= 1;
+    }
     publish(&mut disk, path, &bytes).unwrap();
     let err = encoded::map(&mut disk, path, None).err().expect("bad last frame");
     assert_eq!(encoded::defect_of(&err), Some(Defect::Block));

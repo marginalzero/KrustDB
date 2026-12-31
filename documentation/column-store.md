@@ -36,6 +36,8 @@ Stop readers before adding indexes to a complete, trusted archive.
 
 The builder writes a temporary directory and renames it to `scan/` only after it finishes. It refuses to replace an existing index. The manifest must match the index when the reader opens the archive. Keep the entire directory immutable because the reader does not check every byte of the original columns at open time.
 
+The importer compresses vectors with Zstandard by default. Add `--compression lz4` to trade more disk space for faster decoding. Both codecs support indexed and unindexed archives. The reader detects the codec from each file. Changing compression requires a new import.
+
 For a new archive, `--index-with` builds the index before publication. The importer uses smaller compression blocks for point reads and sorts large local dictionaries to group common prefixes. It remaps their IDs to preserve input row order.
 
 ```sh

@@ -483,14 +483,14 @@ impl Directory {
         block.codec.decode(payload, self.expected(index))
     }
 
-    /// Decode plain Zstandard columns directly into the final image. Each
+    /// Decode plain Zstandard and LZ4 blocks into the final image. Each
     /// task owns whole blocks of one already pinned mapping. Keep allocation
     /// bounded even if a damaged file advertises a huge logical extent.
-    fn zstd_image(&self, bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        if self.options.encrypt || self.options.codec != Codec::Zstd
+    fn column_image(&self, bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        if self.options.encrypt || !matches!(self.options.codec, Codec::Zstd | Codec::Lz4)
             || !(512 * 1024..=64 * 1024 * 1024).contains(&self.logical)
             || !crate::memory::fits_scratch(self.logical as usize)
-            || self.blocks.iter().any(|b| b.encrypted || !matches!(b.codec, Codec::Raw | Codec::Zstd))
+            || self.blocks.iter().any(|b| b.encrypted || (b.codec != Codec::Raw && b.codec != self.options.codec))
         {
             return Ok(None);
         }
@@ -507,7 +507,8 @@ impl Directory {
         // gives it an exclusive slice without raw pointers or a second copy.
         let pieces: Vec<_> = output.chunks_mut(step * size).map(Mutex::new).collect();
         let parts = crate::pool::collect_parallel(pieces.len(), |task| -> io::Result<()> {
-            let mut decoder = zstd::bulk::Decompressor::new().map_err(|_| defect(Defect::Block))?;
+            let mut decoder = (self.options.codec == Codec::Zstd).then(zstd::bulk::Decompressor::new)
+                .transpose().map_err(|_| defect(Defect::Block))?;
             let mut target = lock(&pieces[task]);
             for (i, dst) in target.chunks_mut(size).enumerate() {
                 let block = self.blocks[task * step + i];
@@ -517,7 +518,10 @@ impl Directory {
                     if src.len() != dst.len() { return Err(defect(Defect::Block)); }
                     dst.copy_from_slice(src);
                 } else {
-                    let got = decoder.decompress_to_buffer(src, dst).map_err(|_| defect(Defect::Block))?;
+                    let got = match &mut decoder {
+                        Some(zstd) => zstd.decompress_to_buffer(src, dst),
+                        None => lz4::block::decompress_to_buffer(src, Some(dst.len() as i32), dst),
+                    }.map_err(|_| defect(Defect::Block))?;
                     if got != dst.len() { return Err(defect(Defect::Block)); }
                 }
             }
@@ -569,7 +573,7 @@ pub(crate) fn map_selected(fs: &mut dyn FileSystem, path: &Path, master: Option<
         return Ok(region);
     }
     let directory = Directory::read(bytes.len() as u64, &mut |offset, n| slice(bytes, offset, n), master)?;
-    if row.is_none() && let Some(image) = directory.zstd_image(bytes)? {
+    if row.is_none() && let Some(image) = directory.column_image(bytes)? {
         return Ok(Arc::new(image));
     }
     let mut logical = Vec::new();
