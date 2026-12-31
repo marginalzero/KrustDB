@@ -5,12 +5,26 @@ use crate::fast_hash::FlatGroupTable;
 
 pub(super) fn distinct(ids: &Codes, jobs: &[Work]) -> i64 {
     let words = ids.len.div_ceil(64);
-    let tasks = jobs.len().min(pool::query_threads(0));
+    let rows: usize = jobs.iter().map(|job| job.range.len()).sum();
+    // Avoid creating a large private bitmap for every hardware thread
+    // when that would cost more than half the input code stream.
+    let useful = rows.div_ceil(words.max(1) * 4).max(1);
+    let tasks = jobs.len().min(pool::query_threads(0)).min(useful);
     if tasks == 0 { return 0; }
     let bits = pool::collect_parallel(tasks, |t| {
         let mut bits = vec![0u64; words];
         for job in jobs[t..].iter().step_by(tasks) {
             let page = &ids.ids[job.part];
+            if job.rows.is_none() && job.range.len() >= 1024 {
+                let codes = &page[job.range.clone()];
+                if codes[..129].windows(2).filter(|pair| pair[0] != pair[1]).count() < 64 {
+                    simd::pair_runs(codes, codes, |start, _| {
+                        let id = codes[start] as usize;
+                        bits[id / 64] |= 1 << (id % 64);
+                    });
+                    continue;
+                }
+            }
             job.visit_codes(page, |_, code| {
                 let id = code as usize;
                 bits[id / 64] |= 1 << (id % 64);

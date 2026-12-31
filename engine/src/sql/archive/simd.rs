@@ -196,6 +196,21 @@ pub(super) fn or_popcount_bitsets(bits: &[Vec<u64>]) -> i64 {
     if bits.is_empty() { return 0; }
     let words = bits[0].len();
     assert!(bits.iter().all(|b| b.len() == words), "bitsets must have equal lengths");
+    // Split the output by word position. Each worker owns a disjoint
+    // range of the union, so the final reduction just adds counts.
+    let workers = (words.saturating_mul(bits.len()) >> 17).min(32).min(crate::pool::query_threads(0));
+    if workers >= 2 {
+        return crate::pool::map_chunks(words, 64, 1024, workers, |range| {
+            let pages: Vec<_> = bits.iter().map(|page| &page[range.clone()]).collect();
+            union(&pages)
+        }).into_iter().sum();
+    }
+    union(&bits.iter().map(Vec::as_slice).collect::<Vec<_>>())
+}
+
+fn union(bits: &[&[u64]]) -> i64 {
+    let words = bits[0].len();
+    assert!(bits.iter().all(|b| b.len() == words), "bitsets must have equal lengths");
     #[cfg(target_arch = "x86_64")]
     if words >= 8 && has_avx2_popcnt() {
         // SAFETY: AVX2 and POPCNT availability were checked above.
@@ -667,21 +682,27 @@ mod x86 {
     pub(super) fn sum_i64(xs: &[i64]) -> i128 { super::sum_halves(xs) }
 
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn or_popcount_bitsets(bits: &[Vec<u64>], words: usize) -> i64 {
-        let chunks = words / 4;
+    pub(super) unsafe fn or_popcount_bitsets(bits: &[&[u64]], words: usize) -> i64 {
         let mut total = 0i64;
         let mut buf = [0u64; 4];
-        for c in 0..chunks {
-            let off = c * 4;
-            let mut acc = unsafe { _mm256_loadu_si256(bits[0].as_ptr().add(off).cast()) };
-            for b in &bits[1..] {
-                let v = unsafe { _mm256_loadu_si256(b.as_ptr().add(off).cast()) };
-                acc = _mm256_or_si256(acc, v);
+        // Read a full run of cache lines before moving to the next
+        // worker's bitset. All pages have exactly `words` entries.
+        for off in (0..words / 32 * 32).step_by(32) {
+            let mut acc = [_mm256_setzero_si256(); 8];
+            for b in bits {
+                for (j, a) in acc.iter_mut().enumerate() {
+                    // SAFETY: each 32-word chunk has eight full vectors.
+                    let v = unsafe { _mm256_loadu_si256(b.as_ptr().add(off + j * 4).cast()) };
+                    *a = _mm256_or_si256(*a, v);
+                }
             }
-            unsafe { _mm256_storeu_si256(buf.as_mut_ptr().cast(), acc); }
-            total += i64::from(buf[0].count_ones() + buf[1].count_ones() + buf[2].count_ones() + buf[3].count_ones());
+            for v in acc {
+                // SAFETY: buf has room for exactly one unaligned vector.
+                unsafe { _mm256_storeu_si256(buf.as_mut_ptr().cast(), v); }
+                total += i64::from(buf[0].count_ones() + buf[1].count_ones() + buf[2].count_ones() + buf[3].count_ones());
+            }
         }
-        for i in chunks * 4..words {
+        for i in words / 32 * 32..words {
             let word = bits.iter().fold(0u64, |acc, b| acc | b[i]);
             total += i64::from(word.count_ones());
         }
@@ -1143,6 +1164,24 @@ mod tests {
     #[should_panic(expected = "bitsets must have equal lengths")]
     fn bitsets_reject_mismatched_word_counts_before_dispatch() {
         or_popcount_bitsets(&[vec![0; 8], vec![0; 7]]);
+    }
+
+    #[test]
+    fn large_unions_count_each_word_once_with_uneven_tails() {
+        for n in [7, 67, 193] {
+            let words = 41_031;
+            let mut expected = vec![0u64; words];
+            let bits = (0..n).map(|p| {
+                let mut page = vec![0u64; words];
+                for j in (p..words).step_by(29) {
+                    page[j] = 1u64 << ((j + 11 * p) % 64);
+                    expected[j] |= page[j];
+                }
+                page
+            }).collect::<Vec<_>>();
+            let total: i64 = expected.iter().map(|v| i64::from(v.count_ones())).sum();
+            assert_eq!(or_popcount_bitsets(&bits), total);
+        }
     }
 
     #[test]
