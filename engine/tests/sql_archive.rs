@@ -160,6 +160,44 @@ fn projection_filtering_early_dates_and_empty_windows() {
 }
 
 #[test]
+fn distinct_runs_keep_group_weights_across_worker_slices() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 events\n40003 40003 40003\nregion long\nuser_id long\nkind long\n").unwrap();
+    let mut counts = BTreeMap::new();
+    for part in 0..3 {
+        let path = root.join(part.to_string());
+        fs::create_dir(&path).unwrap();
+        let (mut regions, mut users, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
+        for i in part * 40003..(part + 1) * 40003 {
+            let region = (i / 63) % 7;
+            let user = ((i / 13) % 97) * 9_000_000_007i64;
+            let kind = (i / 31) % 5;
+            regions.push(region as u8);
+            users.push(user);
+            kinds.push(kind as u8);
+            let (n, u, k) = counts.entry(region).or_insert_with(|| (0, BTreeSet::new(), BTreeSet::new()));
+            *n += 1;
+            u.insert(user);
+            k.insert(kind);
+        }
+        vector(&path, "0", Column::Bytes(regions.into()));
+        vector(&path, "1", Column::Longs(users.into()));
+        vector(&path, "2", Column::Bytes(kinds.into()));
+    }
+    let expected: Vec<_> = counts.into_iter().map(|(region, (n, u, k))| {
+        vec![N(region), N(n), N(u.len() as i64), N(k.len() as i64)]
+    }).collect();
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        let mut db = Archive::open(root, 4 << 20).unwrap();
+        let r = db.query("SELECT region, COUNT(*), COUNT(DISTINCT user_id), COUNT(DISTINCT kind) FROM events GROUP BY region HAVING COUNT(*) > 16000 ORDER BY region").unwrap();
+        assert_eq!(r.rows, expected);
+    }
+}
+
+#[test]
 fn exact_distinct_pairs_across_small_compound_keys() {
     let dir = fixture();
     for cache in [0, 4096] {

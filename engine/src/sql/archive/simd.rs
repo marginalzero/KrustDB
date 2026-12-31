@@ -14,9 +14,9 @@ fn has_avx2_popcnt() -> bool {
     std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt")
 }
 
-/// Emit the first pair of each consecutive run, including the first row
-/// of this slice even when a run straddles a worker boundary.
-pub(super) fn pair_runs(a: &[u32], b: &[u32], emit: impl FnMut(u32, u32)) {
+/// Emit (start, length) for each run of equal pairs. Treat the first
+/// row of each worker slice as a new run, including at a shared key.
+pub(super) fn pair_runs(a: &[u32], b: &[u32], emit: impl FnMut(usize, usize)) {
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         // SAFETY: the current CPU supports the requested instructions.
@@ -26,10 +26,10 @@ pub(super) fn pair_runs(a: &[u32], b: &[u32], emit: impl FnMut(u32, u32)) {
 }
 
 #[inline(always)]
-fn scan_pairs(a: &[u32], b: &[u32], mut emit: impl FnMut(u32, u32)) {
+fn scan_pairs(a: &[u32], b: &[u32], mut emit: impl FnMut(usize, usize)) {
     assert_eq!(a.len(), b.len());
     if a.is_empty() { return; }
-    emit(a[0], b[0]);
+    let mut start = 0;
     // Fixed-width comparisons lower to vector instructions. Only the
     // rows following a change need to touch the scatter buffers.
     let mut i = 0;
@@ -41,15 +41,20 @@ fn scan_pairs(a: &[u32], b: &[u32], mut emit: impl FnMut(u32, u32)) {
             mask |= u32::from(change != 0) << k;
         }
         while mask != 0 {
-            let k = mask.trailing_zeros() as usize + 1;
-            emit(x[k], y[k]);
+            let end = i + mask.trailing_zeros() as usize + 1;
+            emit(start, end - start);
+            start = end;
             mask &= mask - 1;
         }
         i += 32;
     }
     for k in i + 1..a.len() {
-        if (a[k], b[k]) != (a[k - 1], b[k - 1]) { emit(a[k], b[k]); }
+        if (a[k], b[k]) != (a[k - 1], b[k - 1]) {
+            emit(start, k - start);
+            start = k;
+        }
     }
+    emit(start, a.len() - start);
 }
 
 // --- Single-pass min/max over nonempty numeric slices ---
@@ -450,7 +455,7 @@ mod x86 {
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
-    pub(super) fn pair_runs(a: &[u32], b: &[u32], emit: impl FnMut(u32, u32)) {
+    pub(super) fn pair_runs(a: &[u32], b: &[u32], emit: impl FnMut(usize, usize)) {
         super::scan_pairs(a, b, emit);
     }
 
@@ -963,13 +968,18 @@ mod tests {
                 for len in 0..=257 {
                     let x = &a[start..start + len];
                     let y = &b[start..start + len];
-                    let mut want: Vec<_> = x.iter().copied().zip(y.iter().copied()).collect();
-                    want.dedup();
+                    let values: Vec<_> = x.iter().copied().zip(y.iter().copied()).collect();
+                    let mut base = 0;
+                    let want: Vec<_> = values.chunk_by(|a, b| a == b).map(|run| {
+                        let start = base;
+                        base += run.len();
+                        (start, run.len())
+                    }).collect();
                     let mut got = Vec::new();
-                    pair_runs(x, y, |left, right| got.push((left, right)));
+                    pair_runs(x, y, |at, n| got.push((at, n)));
                     assert_eq!(got, want);
                     got.clear();
-                    scan_pairs(x, y, |left, right| got.push((left, right)));
+                    scan_pairs(x, y, |at, n| got.push((at, n)));
                     assert_eq!(got, want);
                 }
             }

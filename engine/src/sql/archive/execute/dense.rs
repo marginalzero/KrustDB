@@ -217,7 +217,7 @@ fn pairs<const TRACK: bool>(
     let bits = groups.next_power_of_two().ilog2();
     // Keep the first-group table near 128 KiB per slot on x86. Larger
     // tables avoid excessive scatter on the AArch64 direct-code path.
-    let width = if cfg!(target_arch = "x86_64") || TRACK { 32_768 } else { 262_144 };
+    let width = if cfg!(target_arch = "x86_64") || (TRACK && matches!(keys, PairKeys::Compound(..))) { 32_768 } else { 262_144 };
     let pages = distinct.len.div_ceil(width).max(pool::query_threads(0)).clamp(1, 256);
     let needed = (distinct.len as u64).div_ceil(1u64 << (32 - bits)) as usize;
     if needed <= 256 {
@@ -251,14 +251,22 @@ fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool>(
                 let key = (u64::from(id >> shift) << bits) | u64::from(group);
                 parts[id as usize & mask].push(pack(key));
             };
-            if !TRACK && j.rows.is_none() && j.range.len() >= 1024 && let PairKeys::Single(ids) = keys {
+            if j.rows.is_none() && j.range.len() >= 1024 && let PairKeys::Single(ids) = keys {
                 let a = &ids.ids[j.part][j.range.clone()];
                 let b = &d[j.range.clone()];
                 // A mask is profitable when most rows repeat. Sampling
                 // affects only dispatch, never which pairs are retained.
                 let changes = (1..=128).filter(|&i| (a[i], b[i]) != (a[i - 1], b[i - 1])).count();
                 if changes < 64 {
-                    simd::pair_runs(a, b, scatter);
+                    simd::pair_runs(a, b, |start, n| {
+                        let group = a[start];
+                        if TRACK {
+                            let bin = &mut bins[group as usize];
+                            if bin.count == 0 { bin.first = Row::new(j.part, (j.range.start + start) as u32); }
+                            bin.count += n as u32;
+                        }
+                        scatter(group, b[start]);
+                    });
                     continue;
                 }
             }
@@ -499,6 +507,12 @@ pub(super) fn compound_distinct<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [
     let packed = Packed::build(keys, batches)?;
     if packed.1 > 16 { return None; }
     let size: usize = 1 << packed.1;
+    distinct_groups(plan, batches, jobs, size, PairKeys::Compound(&packed, batches))
+}
+
+fn distinct_groups<'a>(
+    plan: &Plan, batches: &'a [Batch], jobs: &[Work], size: usize, domain: PairKeys<'_>,
+) -> Option<Vec<Winner<'a>>> {
     let mut distinct_fields = Vec::new();
     for (i, field) in plan.fields.iter().enumerate() {
         match field {
@@ -509,8 +523,7 @@ pub(super) fn compound_distinct<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [
     }
     // Count the groups and record their first rows while scattering
     // the first distinct measure. Further measures need only the IDs.
-    let domain = PairKeys::Compound(&packed, batches);
-    let (_, first) = distinct_fields[0];
+    let &(_, first) = distinct_fields.first()?;
     let (bins, first_counts) = pairs::<true>(size, first, jobs, domain);
     let mut distinct_counts = vec![first_counts];
     for &(_, other) in &distinct_fields[1..] {
@@ -839,6 +852,9 @@ pub(super) fn grouped<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids:
     }
     let private = if active.is_empty() { 512 * 1024 } else { 32 * 1024 / active.len() };
     if ids.len <= private {
+        if !active.is_empty() && active.iter().all(|(i, _)| matches!(plan.fields[*i], Field::Distinct(_))) {
+            return distinct_groups(plan, batches, jobs, ids.len, PairKeys::Single(ids)).map(|rows| vec![rows]);
+        }
         if active.len() >= 2 && let Some(rows) = paired_totals(plan, batches, jobs, ids) {
             return Some(vec![rows]);
         }
