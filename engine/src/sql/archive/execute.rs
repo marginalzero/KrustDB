@@ -304,6 +304,15 @@ fn job_step(rows: usize, parts: usize, workers: usize) -> usize {
     rows.div_ceil(pieces).max(8192)
 }
 
+fn split_jobs(jobs: &mut Vec<Work>, part: usize, len: usize, selected: Option<Vec<u32>>, parts: usize, workers: usize) {
+    let rows = selected.map(Arc::new);
+    let n = rows.as_ref().map_or(len, |r| r.len());
+    let step = job_step(n, parts, workers);
+    for start in (0..n).step_by(step) {
+        jobs.push(Work { part, rows: rows.clone(), range: start..(start + step).min(n) });
+    }
+}
+
 struct Prepared {
     jobs: Vec<Work>,
     live: Vec<usize>,
@@ -449,12 +458,7 @@ fn prepare(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Ve
     let parts = live.len();
     let workers = pool::query_threads(0);
     for &p in &live {
-        let rows = selected[p].take().map(Arc::new);
-        let n = rows.as_ref().map_or(batches[p].len, |r| r.len());
-        let step = job_step(n, parts, workers);
-        for start in (0..n).step_by(step) {
-            jobs.push(Work { part: p, rows: rows.clone(), range: start..(start + step).min(n) });
-        }
+        split_jobs(&mut jobs, p, batches[p].len, selected[p].take(), parts, workers);
     }
     let n: usize = jobs.iter().map(|j| j.range.len()).sum();
     if n > 0 {
@@ -697,21 +701,22 @@ fn frequencies(page: &Page, job: &Work) -> Vec<(u32, Row)> {
     let mut bins = vec![(0u32, Row::default()); page.text.as_ref().unwrap().len()];
     let part = job.part;
     macro_rules! scan {
-        ($xs:expr) => {
+        ($items:expr) => {{
+            let xs = &$items[..];
             if let Some(rows) = &job.rows {
                 for &off in &rows[job.range.clone()] {
-                    let bin = &mut bins[$xs[off as usize] as usize];
+                    let bin = &mut bins[xs[off as usize] as usize];
                     if bin.0 == 0 { bin.1 = Row::new(part, off); }
                     bin.0 += 1;
                 }
             } else {
-                for i in job.range.clone() {
-                    let bin = &mut bins[$xs[i] as usize];
-                    if bin.0 == 0 { bin.1 = Row::new(part, i as u32); }
+                for (i, &code) in xs[job.range.clone()].iter().enumerate() {
+                    let bin = &mut bins[code as usize];
+                    if bin.0 == 0 { bin.1 = Row::new(part, (job.range.start + i) as u32); }
                     bin.0 += 1;
                 }
             }
-        };
+        }};
     }
     match &page.values {
         Numbers::Byte(xs) => scan!(xs),
@@ -1207,6 +1212,10 @@ fn grouped(store: &mut Archive, plan: &Plan, batches: &mut [Batch], prep: Prepar
             })
         }
     };
+    output_groups(store, plan, winners, skip)
+}
+
+fn output_groups(store: &mut Archive, plan: &Plan, winners: Vec<Vec<Winner<'_>>>, skip: usize) -> Result<Vec<Vec<SqlValue>>> {
     let mut rows: Vec<_> = winners.into_iter().flatten().collect();
     let cmp = |a: &Winner<'_>, b: &Winner<'_>| {
         compare_by(plan, |i| a.values[i].compare(b.values[i]), a.row, b.row)
@@ -1302,6 +1311,25 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
     if !plan.aggregate && let Some(best) = ordered::top(store, plan, &mut batches)? {
         let rows = materialize(store, plan, &mut batches, best)?;
         return Ok(SqlResult { fields: plan.metadata.clone(), rows });
+    }
+    // An empty-string predicate on a transformed dictionary key can
+    // be applied once per spelling, after counting the raw IDs. If the
+    // reduction is unsupported, prepare the ordinary filtered scan.
+    if let [key @ Scalar::Host(c)] = &plan.keys[..]
+        && let [(col, Test::Text(value, true))] = &plan.filters[..]
+        && c == col && value.is_empty()
+    {
+        let parts: Vec<_> = (0..batches.len()).collect();
+        store.fetch(&mut batches, &[*c], &parts)?;
+        let mut jobs = Vec::new();
+        let workers = pool::query_threads(0);
+        for (part, batch) in batches.iter().enumerate() {
+            split_jobs(&mut jobs, part, batch.len, None, batches.len(), workers);
+        }
+        if let Some(rows) = dictionary::grouped(key, plan, &batches, &jobs) {
+            let rows = output_groups(store, plan, vec![rows], plan.skip)?;
+            return Ok(SqlResult { fields: plan.metadata.clone(), rows });
+        }
     }
     store.indexed_keys(plan, &mut batches)?;
     let prep = prepare(store, plan, &mut batches, (0..store.rows.len()).collect())?;

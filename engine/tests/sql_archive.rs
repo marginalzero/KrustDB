@@ -203,6 +203,37 @@ fn dictionary_top_k_handles_unused_codes_and_duplicate_spellings() {
 }
 
 #[test]
+fn host_groups_filter_empty_spellings_and_preserve_unmatched_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 visits\n10\nurl text\nid long\n").unwrap();
+    let p = root.join("0");
+    fs::create_dir(&p).unwrap();
+    let dict = ["", "http://x/r", "http://x/r\ns", "http://x/a", "https://www.x/é",
+                "http://xy/b", "http://x", "x", "http://www./p", "http://x/z"];
+    let mut off = vec![0];
+    for s in dict { off.push(off.last().unwrap() + s.len() as i32); }
+    vector(&p, "0", Column::Bytes(vec![0, 1, 3, 2, 4, 5, 6, 7, 8, 1].into()));
+    vector(&p, "0.off", Column::Ints(off.into()));
+    vector(&p, "0.str", Column::Bytes(dict.concat().into_bytes().into()));
+    vector(&p, "1", Column::Bytes((0..10u8).collect::<Vec<_>>().into()));
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        let mut db = Archive::open(root, 4096).unwrap();
+        let groups = db.query("SELECT url_host(url) AS k, COUNT(*), MIN(url), MAX(url) FROM visits WHERE url <> '' GROUP BY k ORDER BY 2 DESC, k").unwrap();
+        assert_eq!(groups.rows, vec![
+            vec![text("x"), N(5), text("http://x/a"), text("x")],
+            vec![text("http://x"), N(1), text("http://x"), text("http://x")],
+            vec![text("http://x/r\ns"), N(1), text("http://x/r\ns"), text("http://x/r\ns")],
+            vec![text("www."), N(1), text("http://www./p"), text("http://www./p")],
+            vec![text("xy"), N(1), text("http://xy/b"), text("http://xy/b")],
+        ]);
+        let sum = db.query("SELECT url_host(url) AS k, SUM(id) FROM visits WHERE url <> '' GROUP BY k HAVING COUNT(*) > 1").unwrap();
+        assert_eq!(sum.rows, vec![vec![text("x"), decimal(23)]]);
+    }
+}
+
+#[test]
 fn indexed_group_keys_are_only_decoded_after_ranking() {
     let dir = fixture();
     let root = dir.path();

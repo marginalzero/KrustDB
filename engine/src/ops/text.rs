@@ -413,11 +413,21 @@ pub(crate) fn text_of(x: &Value) -> Option<&[u8]> {
 /// leading www. from HTTP(S) authorities with a path and leaves unmatched
 /// input intact. As in the SQL expression, the path cannot contain LF.
 pub(crate) fn url_host_bytes(s: &[u8]) -> &[u8] {
-    let Some(body) = s.strip_prefix(b"https://").or_else(|| s.strip_prefix(b"http://")) else { return s };
-    let Some(end) = memchr::memchr(b'/', body) else { return s };
-    if end == 0 || memchr::memchr(b'\n', &body[end..]).is_some() { return s; }
+    let Some((host, prefix)) = url_authority(s) else { return s };
+    if memchr::memchr(b'\n', &s[prefix.len()..]).is_some() { return s; }
+    host
+}
+
+/// Return the normalized authority and its exact prefix including the
+/// first path slash. Callers still have to rule out a newline in the path.
+#[inline]
+pub(crate) fn url_authority(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let body = s.strip_prefix(b"https://").or_else(|| s.strip_prefix(b"http://"))?;
+    let end = memchr::memchr(b'/', body)?;
+    if end == 0 { return None; }
     let name = &body[..end];
-    name.strip_prefix(b"www.").filter(|rest| !rest.is_empty()).unwrap_or(name)
+    let host = name.strip_prefix(b"www.").filter(|rest| !rest.is_empty()).unwrap_or(name);
+    Some((host, &s[..s.len() - body.len() + end + 1]))
 }
 
 /// Apply URL_HOST to a symbol domain in encounter order. Batch admission

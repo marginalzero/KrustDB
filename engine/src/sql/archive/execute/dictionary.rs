@@ -77,19 +77,39 @@ pub(super) fn grouped<'a>(key: &Scalar, plan: &Plan, batches: &'a [Batch], jobs:
     if jobs.is_empty() || jobs.iter().any(|j| batches[j.part].page(*col).text.as_ref().unwrap().len() > j.range.len() * 2) {
         return None;
     }
+    let nonempty = plan.filters.iter().any(|(c, t)| c == col && matches!(t, super::Test::Text(s, true) if s.is_empty()));
     let partial = pool::collect_parallel(jobs.len(), |i| {
         let j = &jobs[i];
         let page = batches[j.part].page(*col);
         let dict = page.text.as_ref().unwrap();
+        let data = dict.bytes.as_deref().unwrap();
+        let offsets = &dict.offsets[..];
         let mut groups = Groups::default();
         groups.reserve((dict.len() / 8).min(32_768));
         // Sorted local dictionaries place entries with the same host next to
         // each other. Coalesce adjacent identical keys before hashing.
         let mut pending: Option<(&[u8], Summary<'_>)> = None;
+        let by_host = matches!(key, Scalar::Host(_));
+        let mut lines = memchr::memchr_iter(b'\n', if by_host { data } else { &[] });
+        let mut next = lines.next().unwrap_or(usize::MAX);
+        let mut previous: Option<(&[u8], &[u8])> = None;
         for (id, (count, first)) in frequencies(page, j).into_iter().enumerate() {
             if count == 0 { continue; }
-            let v = dict.get(id);
-            let k = if matches!(key, Scalar::Host(_)) { host(v) } else { v };
+            let v = &data[offsets[id] as usize..offsets[id + 1] as usize];
+            if nonempty && v.is_empty() { continue; }
+            // The prefix includes the first path separator, so matching
+            // it proves authority equality even on unsorted dictionaries.
+            let k = if !by_host {
+                v
+            } else if next < offsets[id + 1] as usize {
+                while next < offsets[id + 1] as usize { next = lines.next().unwrap_or(usize::MAX); }
+                host(v)
+            } else if let Some((name, prefix)) = previous && v.starts_with(prefix) {
+                name
+            } else {
+                previous = crate::ops::text::url_authority(v);
+                previous.map_or(v, |(name, _)| name)
+            };
             // Each string has i32 offsets, and the archive has < 2^32 rows.
             let g = Summary { first, count, bytes: v.len() as u64 * u64::from(count), min: v, max: v };
             if let Some((pk, pg)) = &mut pending {
