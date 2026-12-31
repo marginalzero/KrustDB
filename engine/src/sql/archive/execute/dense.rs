@@ -247,6 +247,21 @@ fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool>(
         let mut bins = if TRACK { vec![Bin::default(); groups] } else { Vec::new() };
         for j in jobs[t..].iter().step_by(chunks) {
             let d = &distinct.ids[j.part];
+            let mut scatter = |group: u32, id: u32| {
+                let key = (u64::from(id >> shift) << bits) | u64::from(group);
+                parts[id as usize & mask].push(pack(key));
+            };
+            if !TRACK && j.rows.is_none() && j.range.len() >= 1024 && let PairKeys::Single(ids) = keys {
+                let a = &ids.ids[j.part][j.range.clone()];
+                let b = &d[j.range.clone()];
+                // A mask is profitable when most rows repeat. Sampling
+                // affects only dispatch, never which pairs are retained.
+                let changes = (1..=128).filter(|&i| (a[i], b[i]) != (a[i - 1], b[i - 1])).count();
+                if changes < 64 {
+                    simd::pair_runs(a, b, scatter);
+                    continue;
+                }
+            }
             let mut previous = None;
             keys.visit(j, |row, group| {
                 // Preserve all group weights. Repeated (group, distinct ID)
@@ -255,8 +270,7 @@ fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool>(
                 let id = d[row.offset()];
                 if previous == Some((group, id)) { return; }
                 previous = Some((group, id));
-                let key = (u64::from(id >> shift) << bits) | u64::from(group);
-                parts[id as usize & mask].push(pack(key));
+                scatter(group, id);
             });
         }
         (bins, parts)

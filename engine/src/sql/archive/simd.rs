@@ -14,6 +14,44 @@ fn has_avx2_popcnt() -> bool {
     std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt")
 }
 
+/// Emit the first pair of each consecutive run, including the first row
+/// of this slice even when a run straddles a worker boundary.
+pub(super) fn pair_runs(a: &[u32], b: &[u32], emit: impl FnMut(u32, u32)) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: the current CPU supports the requested instructions.
+        return unsafe { x86::pair_runs(a, b, emit) };
+    }
+    scan_pairs(a, b, emit)
+}
+
+#[inline(always)]
+fn scan_pairs(a: &[u32], b: &[u32], mut emit: impl FnMut(u32, u32)) {
+    assert_eq!(a.len(), b.len());
+    if a.is_empty() { return; }
+    emit(a[0], b[0]);
+    // Fixed-width comparisons lower to vector instructions. Only the
+    // rows following a change need to touch the scatter buffers.
+    let mut i = 0;
+    while i + 32 < a.len() {
+        let (x, y) = (&a[i..=i + 32], &b[i..=i + 32]);
+        let mut mask = 0u32;
+        for k in 0..32 {
+            let change = (x[k] ^ x[k + 1]) | (y[k] ^ y[k + 1]);
+            mask |= u32::from(change != 0) << k;
+        }
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize + 1;
+            emit(x[k], y[k]);
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    for k in i + 1..a.len() {
+        if (a[k], b[k]) != (a[k - 1], b[k - 1]) { emit(a[k], b[k]); }
+    }
+}
+
 // --- Single-pass min/max over nonempty numeric slices ---
 
 pub(super) fn minmax_u8(xs: &[u8]) -> (u8, u8) {
@@ -410,6 +448,11 @@ static LANES: [[u8; 8]; 256] = {
 mod x86 {
     use super::{BinaryOp, scalar_count_cmp, scalar_filter_cmp};
     use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn pair_runs(a: &[u32], b: &[u32], emit: impl FnMut(u32, u32)) {
+        super::scan_pairs(a, b, emit);
+    }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn minmax_u8(xs: &[u8]) -> (u8, u8) {
@@ -910,6 +953,28 @@ mod x86 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_runs_preserve_one_copy_across_lane_and_slice_boundaries() {
+        let a: Vec<_> = (0..267u32).map(|i| i / 31).collect();
+        for width in [1, 2, 7, 16, 31, 32, 33, 64, 257, 512] {
+            let b: Vec<_> = (0..267u32).map(|i| u32::MAX - i / width).collect();
+            for start in [0, 1, 7] {
+                for len in 0..=257 {
+                    let x = &a[start..start + len];
+                    let y = &b[start..start + len];
+                    let mut want: Vec<_> = x.iter().copied().zip(y.iter().copied()).collect();
+                    want.dedup();
+                    let mut got = Vec::new();
+                    pair_runs(x, y, |left, right| got.push((left, right)));
+                    assert_eq!(got, want);
+                    got.clear();
+                    scan_pairs(x, y, |left, right| got.push((left, right)));
+                    assert_eq!(got, want);
+                }
+            }
+        }
+    }
 
     const OPS: [BinaryOp; 6] = [
         BinaryOp::Eq, BinaryOp::NotEq, BinaryOp::Lt, BinaryOp::LtEq, BinaryOp::Gt, BinaryOp::GtEq,
