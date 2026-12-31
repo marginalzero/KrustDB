@@ -487,6 +487,14 @@ fn substring_index_is_exact_across_boundaries_and_cache_evictions() {
     bytes.extend_from_slice("café north".as_bytes());
     offsets.push(bytes.len() as i32);
     for i in 1..n - 2 {
+        if (23..=26).contains(&i) {
+            // A false hit spans IDs 23 and 25 through an empty entry.
+            // Searching again at the boundary must still find ID 25.
+            let s: &[u8] = match i { 23 => b"ab", 24 => b"", 25 => b"abab", _ => b"ab" };
+            bytes.extend_from_slice(s);
+            offsets.push(bytes.len() as i32);
+            continue;
+        }
         bytes.extend(std::iter::repeat_n(b'x', 550));
         bytes.extend_from_slice(match i {
             11 => b"abc---bcd---cde", // all trigrams but no match
@@ -513,12 +521,18 @@ fn substring_index_is_exact_across_boundaries_and_cache_evictions() {
         "SELECT COUNT(*) FROM t WHERE s LIKE '%xx%'",
         "SELECT COUNT(DISTINCT s) FROM t WHERE s LIKE '%café%'",
         "SELECT s,COUNT(*) FROM t WHERE s LIKE '%abcde%' GROUP BY s",
+        "SELECT id, s FROM t WHERE s LIKE '%abab%'",
+        "SELECT id, s FROM t WHERE id >= 23 AND id < 27 AND s NOT LIKE '%abab%'",
+        "SELECT COUNT(*) FROM t WHERE id >= 23 AND id < 27 AND s LIKE '%abab%'",
+        "SELECT id FROM t WHERE s LIKE '%xxx%' ORDER BY id LIMIT 40",
     ];
     let mut plain = Archive::open(root, 0).unwrap();
     let expected: Vec<_> = sql.iter().map(|q| plain.query(q).unwrap().rows).collect();
     assert_eq!(expected[0], vec![vec![N(1)]]);
     assert_eq!(expected[1], vec![vec![N(7177)], vec![N(0)]]);
     assert_eq!(expected[3], vec![vec![N(8191), text("")]]);
+    assert_eq!(expected[11], vec![vec![N(25), text("abab")]]);
+    assert_eq!(expected[13], vec![vec![N(1)]]);
     Archive::build_index(root).unwrap();
     assert!(root.join("scan/1.grams").is_file());
     for capacity in [0, 32 << 10, 32 << 20] {

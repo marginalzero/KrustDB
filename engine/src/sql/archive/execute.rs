@@ -378,7 +378,7 @@ fn prepare(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Ve
             && super::grams::eligible(store, plan, col)
             && (!neg || live.iter().all(|&p| selected[p].as_ref().is_some_and(|r| r.len() < batches[p].len / 16)))
         {
-            super::grams::apply(store, batches, &mut live, &mut selected, col, needle, *neg)?;
+            super::grams::apply(store, plan, batches, &mut live, &mut selected, col, (needle, *neg))?;
             continue;
         }
         if let Test::Text(value, neg) = test && value.is_empty()
