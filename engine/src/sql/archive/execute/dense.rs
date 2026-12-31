@@ -46,6 +46,97 @@ enum Reduction<'a> {
     Distinct(&'a Codes, FlatGroupTable<u64>, Vec<u32>),
 }
 
+/// For a filter and grouping over the same byte column, consume each
+/// vector of matching offsets immediately. No full selection or global
+/// equality codes are needed. Keep the first input row for tied counts.
+pub(super) fn filtered_counts<'a>(
+    store: &mut super::Archive, plan: &Plan, batches: &'a mut [Batch],
+) -> super::Result<Option<Vec<Winner<'a>>>> {
+    let [(col, super::Test::Compare(op, bound))] = &plan.filters[..] else { return Ok(None); };
+    if !matches!(&plan.keys[..], [Scalar::Number(c, _)] if c == col)
+        || !super::rank::just_counts(plan)
+    {
+        return Ok(None);
+    }
+    let mut live: Vec<_> = (0..batches.len()).collect();
+    if let Some(index) = &store.index {
+        let bounds = &index.ranges[*col];
+        live.retain(|&p| super::range_test(bounds[p], &plan.filters[0].1) != Some(false));
+        if live.iter().any(|&p| bounds[p].0 < 0 || bounds[p].1 > 255) { return Ok(None); }
+    }
+    if live.is_empty() { return Ok(Some(Vec::new())); }
+    store.fetch(batches, &[*col], &live)?;
+    let workers = pool::query_threads(0);
+    let mut jobs = Vec::new();
+    for &p in &live {
+        if !matches!(batches[p].page(*col).values, Numbers::Byte(_)) { return Ok(None); }
+        super::split_jobs(&mut jobs, p, batches[p].len, None, live.len(), workers);
+    }
+    let tasks = jobs.len().min(workers);
+    let counts = pool::collect_parallel(tasks, |t| {
+        // Stripe hot counters to avoid dependencies on skewed columns.
+        let mut stripes = vec![[Bin::default(); 4]; 256];
+        let mut hits = [0; super::BLOCK_ROWS];
+        for job in jobs[t..].iter().step_by(tasks) {
+            let page = batches[job.part].page(*col);
+            let Numbers::Byte(xs) = &page.values else { unreachable!() };
+            let mut pos = job.range.start;
+            while pos < job.range.end {
+                let start = pos;
+                let block = start / super::BLOCK_ROWS;
+                pos = ((block + 1) * super::BLOCK_ROWS).min(job.range.end);
+                let (lo, hi) = page.blocks.get(block).copied().or(page.bounds).unwrap();
+                let keep = super::range_test((lo, hi), &plan.filters[0].1);
+                if keep == Some(false) { continue; }
+                let data = &xs[start..pos];
+                if lo == hi {
+                    stripes[lo as usize][0].merge(Bin {
+                        first: Row::new(job.part, start as u32),
+                        count: data.len() as u32,
+                    });
+                } else if *op == super::BinaryOp::Eq || (hi == lo + 1 && keep.is_none()) {
+                    // An undecided comparison over two adjacent values
+                    // accepts just one of them. Counting needs no offsets.
+                    let key = if *op == super::BinaryOp::Eq {
+                        *bound
+                    } else if compare(*op, lo, *bound) { lo } else { hi };
+                    let n = simd::count_cmp_u8(data, super::BinaryOp::Eq, key);
+                    if n == 0 { continue; }
+                    let bin = &mut stripes[key as usize][0];
+                    if bin.count == 0 {
+                        let offset = memchr::memchr(key as u8, data).unwrap();
+                        bin.first = Row::new(job.part, (start + offset) as u32);
+                    }
+                    bin.count += n as u32;
+                } else if keep == Some(true) {
+                    for (i, &key) in data.iter().enumerate() {
+                        stripes[key as usize][i % 4].add(Row::new(job.part, (start + i) as u32));
+                    }
+                } else {
+                    let n = simd::filter_cmp_u8(data, start as u32, *op, *bound, &mut hits);
+                    for (i, &off) in hits[..n].iter().enumerate() {
+                        stripes[xs[off as usize] as usize][i % 4].add(Row::new(job.part, off));
+                    }
+                }
+            }
+        }
+        stripes.into_iter().map(|[mut a, b, c, d]| {
+            a.merge(b);
+            a.merge(c);
+            a.merge(d);
+            a
+        }).collect::<Vec<_>>()
+    });
+    let mut bins = vec![Bin::default(); 256];
+    for partial in counts {
+        for (b, p) in bins.iter_mut().zip(partial) { b.merge(p); }
+    }
+    let state: Vec<_> = plan.fields.iter().map(|f| {
+        if matches!(f, Field::Count) { Reduction::Count } else { Reduction::Key }
+    }).collect();
+    Ok(Some(finish(plan, batches, &bins, &state)))
+}
+
 fn finish<'a>(plan: &Plan, batches: &'a [Batch], bins: &[Bin], state: &[Reduction<'_>]) -> Vec<Winner<'a>> {
     let value = |id: usize, i: usize| {
         let b = bins[id];
@@ -353,13 +444,21 @@ fn frequent<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Codes, n
     let stride = ids.len.div_ceil(width);
     let len = order.len() * stride;
     if len.saturating_mul(threads) > 4_194_304 { return None; }
+    // Probe a small table before the much wider exact bucket map.
+    // Both widths are powers of two and the histogram is at least
+    // twice as wide, so this prefilter can only add false positives.
+    const WIDTH: usize = 8192;
     let mut base = vec![u32::MAX; width];
-    for (i, &b) in order.iter().enumerate() { base[b] = (i * stride) as u32; }
+    let mut allowed = vec![false; WIDTH];
+    for (i, &b) in order.iter().enumerate() {
+        base[b] = (i * stride) as u32;
+        allowed[b & (WIDTH - 1)] = true;
+    }
     let partial = pool::collect_parallel(threads, |t| {
         let mut bins = vec![Bin::default(); len];
         for j in jobs[t..].iter().step_by(threads) {
             let page = &ids.ids[j.part];
-            j.visit_codes(page, |row, id| {
+            j.visit_matches(page, |id| allowed[id as usize & (WIDTH - 1)], |row, id| {
                 let id = id as usize;
                 let start = base[id & (width - 1)];
                 if start != u32::MAX { bins[start as usize + id / width].add(row); }

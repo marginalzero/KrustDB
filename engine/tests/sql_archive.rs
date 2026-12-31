@@ -221,6 +221,56 @@ fn rejects_unsupported_queries_and_malformed_dictionaries() {
 }
 
 #[test]
+fn byte_histograms_keep_first_rows_across_blocks_and_partitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 events\n65539 65539 65539\nk long\n").unwrap();
+    for part in 0..3 {
+        let path = root.join(part.to_string());
+        fs::create_dir(&path).unwrap();
+        let mut keys = vec![0u8; 65_539];
+        keys[1] = 204;
+        keys[1023] = 2;
+        keys[1024] = 255;
+        keys[65_537] = 2;
+        keys[65_538] = 204;
+        vector(&path, "0", Column::Bytes(keys.into()));
+    }
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        let mut db = Archive::open(root, 1 << 20).unwrap();
+        let r = db.query("SELECT k, COUNT(*) FROM events WHERE k <> 0 GROUP BY k ORDER BY 2 DESC").unwrap();
+        assert_eq!(r.rows, vec![vec![N(204), N(6)], vec![N(2), N(6)], vec![N(255), N(3)]]);
+        let r = db.query("SELECT k, COUNT(*) FROM events WHERE k > -1 GROUP BY k HAVING COUNT(*) > 3 ORDER BY 2 DESC LIMIT 1 OFFSET 1").unwrap();
+        assert_eq!(r.rows, vec![vec![N(204), N(6)]]);
+        let r = db.query("SELECT k, COUNT(*) FROM events WHERE k >= 256 GROUP BY k").unwrap();
+        assert!(r.rows.is_empty());
+        let r = db.query("SELECT COUNT(*) FROM events WHERE k IN (2,255) GROUP BY k ORDER BY 1").unwrap();
+        assert_eq!(r.rows, vec![vec![N(3)], vec![N(6)]]);
+    }
+}
+
+#[test]
+fn pruned_partitions_never_open_a_wide_equality_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 events\n4 4\ntenant long\nitem long\nstate long\n").unwrap();
+    for part in 0..2 {
+        let path = root.join(part.to_string());
+        fs::create_dir(&path).unwrap();
+        vector(&path, "0", Column::Bytes(vec![part; 4].into()));
+        vector(&path, "1", Column::Longs(vec![9_000_000_000, 4, 9_000_000_000, 9_000_000_000].into()));
+        vector(&path, "2", Column::Shorts(vec![-1, 3, 4, 3].into()));
+    }
+    Archive::build_index(root).unwrap();
+    fs::remove_file(root.join("0/1")).unwrap();
+    let mut db = Archive::open(root, 0).unwrap();
+    let r = db.query("SELECT state, COUNT(*) FROM events WHERE item = 9000000000 AND state IN (-1,3) AND tenant = 1 GROUP BY state ORDER BY 1").unwrap();
+    assert_eq!(r.rows, vec![vec![N(-1), N(1)], vec![N(3), N(1)]]);
+    assert!(db.query("SELECT state FROM events WHERE item = 9000000000 AND tenant = 0").is_err());
+}
+
+#[test]
 fn ordered_blocks_prune_predicate_columns_only_when_proven() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

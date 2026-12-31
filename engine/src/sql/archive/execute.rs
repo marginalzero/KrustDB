@@ -227,7 +227,24 @@ fn select(page: &Page, len: usize, rows: Option<Vec<u32>>, test: &Test) -> Vec<u
             Numbers::Int(a) => numeric(&a[..], rows, page, *op, *v),
             Numbers::Long(a) => numeric(&a[..], rows, page, *op, *v),
         },
-        Test::In(values, neg) => filter_blocks(len, rows, Some((page, test)), |i| values.contains(&xs.get(i)) != *neg),
+        Test::In(values, neg) => {
+            let bounds = Some((page, test));
+            if let [a, b] = values.as_slice() {
+                macro_rules! scan {
+                    ($xs:expr) => { filter_blocks(len, rows, bounds, |i| {
+                        let v = i64::from($xs[i]);
+                        ((v == *a) | (v == *b)) != *neg
+                    }) };
+                }
+                return match xs {
+                    Numbers::Byte(v) => scan!(v),
+                    Numbers::Short(v) => scan!(v),
+                    Numbers::Int(v) => scan!(v),
+                    Numbers::Long(v) => scan!(v),
+                };
+            }
+            filter_blocks(len, rows, bounds, |i| values.contains(&xs.get(i)) != *neg)
+        }
         Test::Text(value, neg) if value.is_empty() => {
             let dict = page.text.as_ref().unwrap();
             let mut codes = dict.offsets.windows(2).enumerate().filter(|(_, w)| w[0] == w[1]);
@@ -284,6 +301,36 @@ impl Work {
         } else {
             for (i, &code) in page[self.range.clone()].iter().enumerate() {
                 emit(Row::new(self.part, (self.range.start + i) as u32), code);
+            }
+        }
+    }
+
+    // Issue independent bucket probes in groups of eight. Unset bits
+    // need no full-key lookup. Emit matches in the original input order.
+    #[inline]
+    fn visit_matches(&self, page: &[u32], keep: impl Fn(u32) -> bool, mut emit: impl FnMut(Row, u32)) {
+        if self.rows.is_some() {
+            self.visit_codes(page, |row, code| {
+                if keep(code) { emit(row, code); }
+            });
+            return;
+        }
+        let (blocks, tail) = page[self.range.clone()].as_chunks::<8>();
+        for (block, codes) in blocks.iter().enumerate() {
+            let mut mask = 0u32;
+            for (lane, &code) in codes.iter().enumerate() {
+                mask |= u32::from(keep(code)) << lane;
+            }
+            while mask != 0 {
+                let lane = mask.trailing_zeros();
+                let offset = (self.range.start + 8 * block) as u32 + lane;
+                emit(Row::new(self.part, offset), codes[lane as usize]);
+                mask &= mask - 1;
+            }
+        }
+        for (i, &code) in tail.iter().enumerate() {
+            if keep(code) {
+                emit(Row::new(self.part, (self.range.end - tail.len() + i) as u32), code);
             }
         }
     }
@@ -364,14 +411,18 @@ fn prepare(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Ve
             if !matches!(t, Test::Text(s, _) if s.is_empty()) { sizes[*c] = false; }
         }
     }
-    // Filter cheap integer columns first. If a partition has no matching
-    // rows, neither subsequent predicates nor output columns need opening.
+    // Prune whole partitions with every available bound before choosing
+    // the first input to read. A selective equality on a wide column
+    // should not force I/O outside a narrower date or tenant range.
+    if plan.filters.len() > 1 && let Some(index) = &store.index {
+        live.retain(|&p| plan.filters.iter().all(|(c, test)| {
+            store.columns[*c].1 || range_test(index.ranges[*c][p], test) != Some(false)
+        }));
+    }
     let mut filters: Vec<_> = plan.filters.iter().collect();
     filters.sort_by_key(|&(c, test)| {
-        // With one page, try an equality outside the small integer range
-        // first. For multiple parts, narrow predicates can prune I/O.
         match test {
-            Test::Compare(BinaryOp::Eq, v) if batches.len() == 1 && i32::try_from(*v).is_err() => 0,
+            Test::Compare(BinaryOp::Eq, v) if live.len() <= pool::query_threads(0) && i32::try_from(*v).is_err() => 0,
             Test::Contains(_, false) => 3,
             Test::Contains(_, true) => 4,
             _ if store.columns[*c].1 => 2,
@@ -1332,6 +1383,10 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
     if let Some(rows) = count_only(store, plan, &mut batches)? {
         return Ok(SqlResult { fields: plan.metadata.clone(), rows });
     }
+    if let Some(groups) = dense::filtered_counts(store, plan, &mut batches)? {
+        let rows = output_groups(store, plan, vec![groups], plan.skip)?;
+        return Ok(SqlResult { fields: plan.metadata.clone(), rows });
+    }
     if !plan.aggregate && let Some(best) = ordered::top(store, plan, &mut batches)? {
         let rows = materialize(store, plan, &mut batches, best)?;
         return Ok(SqlResult { fields: plan.metadata.clone(), rows });
@@ -1370,7 +1425,25 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, Batch, Groups, Numbers, Page, Partitioned, Row, Scalar, Tagged, job_step};
+    use super::{Arc, Batch, Groups, Numbers, Page, Partitioned, Row, Scalar, Tagged, Work, job_step};
+
+    #[test]
+    fn candidate_masks_keep_offsets_for_subranges_and_filtered_rows() {
+        let page: Vec<u32> = (0..256).map(|i| (i * 131) % 97).collect();
+        let selection: Arc<Vec<u32>> = Arc::new((0..256).step_by(3).collect());
+        for rows in [None, Some(selection)] {
+            for n in 0..81 {
+                let job = Work { part: 7, rows: rows.clone(), range: 3..3 + n };
+                for bound in [0, 9, 65, 97] {
+                    let mut expected = Vec::new();
+                    job.visit_codes(&page, |r, c| if c < bound { expected.push((r, c)); });
+                    let mut actual = Vec::new();
+                    job.visit_matches(&page, |c| c < bound, |r, c| actual.push((r, c)));
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn identical_tags_still_compare_both_raw_columns() {

@@ -15,13 +15,15 @@ pub(super) fn prefix<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], job
     }
     let packed = Packed::build(keys, batches)?;
     let (Piece::Code(first), _) = packed.0.first()? else { return None };
-    let mut allowed = vec![false; 65_536];
+    const WIDTH: usize = 8192;
+    let bucket = |code: u32| code as usize & (WIDTH - 1);
+    let mut allowed = vec![false; WIDTH];
     let mut groups = FastHashMap::default();
     let mut entries = Vec::new();
     for row in jobs.iter().flat_map(Work::iter).take(4096) {
         let k = packed.get(batches, row);
         if let std::collections::hash_map::Entry::Vacant(e) = groups.entry(k) {
-            allowed[first.ids[row.part()][row.offset()] as u16 as usize] = true;
+            allowed[bucket(first.ids[row.part()][row.offset()])] = true;
             e.insert(entries.len());
             entries.push(Entry { hash: mix64(k), row, weight: 0 });
             if entries.len() == cap { break; }
@@ -32,13 +34,9 @@ pub(super) fn prefix<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], job
         let mut counts = vec![0u32; cap];
         let j = &jobs[i];
         let page = &first.ids[j.part];
-        for row in j.iter() {
-            if allowed[page[row.offset()] as u16 as usize]
-                && let Some(&id) = groups.get(&packed.get(batches, row))
-            {
-                counts[id] += 1;
-            }
-        }
+        j.visit_matches(page, |code| allowed[bucket(code)], |row, _| {
+            if let Some(&id) = groups.get(&packed.get(batches, row)) { counts[id] += 1; }
+        });
         counts
     });
     for counts in partial {
@@ -107,7 +105,11 @@ pub(super) fn wide_pairs<'a>(
         return Ok(None);
     }
     let rows = jobs.iter().map(|j| j.range.len()).sum::<usize>();
-    let slots = rows.div_ceil(65_536).clamp(1, 1024).next_power_of_two();
+    // Small filtered inputs can still have thousands of distinct pairs.
+    // Give those reductions enough independent buckets for the pool,
+    // without multiplying the fan-out for large unfiltered scans.
+    let target = pool::query_threads(0).saturating_mul(4).min(rows / 4096);
+    let slots = rows.div_ceil(65_536).max(target).clamp(1, 1024).next_power_of_two();
     let mask = slots - 1;
     let pages = pool::collect_parallel(jobs.len(), |p| {
         let job = &jobs[p];
@@ -427,8 +429,8 @@ fn component_candidates(ids: &super::Codes, jobs: &[Work], n: usize, k: usize, b
         let j = &jobs[i];
         let page = &ids.ids[j.part];
         let mut rows = Vec::with_capacity(j.range.len() / 64);
-        j.visit_codes(page, |row, code| {
-            if allowed[code as usize & (width - 1)] { rows.push(row.offset() as u32); }
+        j.visit_matches(page, |code| allowed[code as usize & (width - 1)], |row, _| {
+            rows.push(row.offset() as u32);
         });
         Work { part: j.part, range: 0..rows.len(), rows: Some(std::sync::Arc::new(rows)) }
     });
