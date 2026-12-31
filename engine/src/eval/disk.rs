@@ -2207,6 +2207,7 @@ impl Database {
                     part_len,
                     &part_inputs,
                     tmpl,
+                    pool::query_threads(self.worker_limit),
                     |rep, partial| {
                         let h = ops::order::hash_table_row(&by_refs, rep);
                         key_row.clear();

@@ -614,6 +614,96 @@ impl PartitionResults {
     }
 }
 
+// A compact key can accumulate integer totals and the first/last row
+// of each group directly. Local IDs never cross a partition boundary.
+// Emit ordinary AggStates in encounter order for the catalog merger.
+fn direct_partials(
+    key: &Column, len: usize, inputs: &[(Column, Option<Column>)], template: &[AggState],
+    threads: usize, emit: &mut impl FnMut(usize, &mut Vec<AggState>),
+) -> Result<bool, QError> {
+    use super::query::grouped::{BLOCK, DirectKey};
+    #[derive(Clone, Copy)]
+    struct Group {
+        first: usize,
+        last: usize,
+        count: i64,
+    }
+    if len < 16_384 || key.len() != len { return Ok(false); }
+    let mut measures = Vec::new();
+    for (state, (column, _)) in template.iter().zip(inputs) {
+        match (&state.0, column) {
+            (State::Count(_) | State::First { .. } | State::Last { .. }, _) => {}
+            (State::SumInt { .. }, Column::Longs(xs)) if xs.len() == len => measures.push(&xs[..]),
+            _ => return Ok(false),
+        }
+    }
+    let Some(key) = DirectKey::try_from(key) else { return Ok(false) };
+    let domain = key.domain();
+    let workers = threads.min(len / 65_536).max(1);
+    let slot = size_of::<Group>() + measures.len() * size_of::<i64>() + size_of::<usize>();
+    if domain > len / 4 || !crate::memory::fits_scratch(domain.saturating_mul(slot).saturating_mul(workers)) {
+        return Ok(false);
+    }
+    let parts = crate::pool::map_chunks(len, BLOCK, 65_536, workers, |range| {
+        let mut groups = vec![Group { first: usize::MAX, last: 0, count: 0 }; domain];
+        let mut sums = vec![vec![0i64; domain]; measures.len()];
+        let mut ids = [0u32; BLOCK];
+        for start in (range.clone()).step_by(BLOCK) {
+            let n = (range.end - start).min(BLOCK);
+            let ids = &mut ids[..n];
+            key.fill_ids_only(start, ids);
+            for (i, &id) in ids.iter().enumerate() {
+                let group = &mut groups[id as usize];
+                group.first = group.first.min(start + i);
+                group.last = start + i;
+                group.count += 1;
+            }
+            for (values, totals) in measures.iter().zip(&mut sums) {
+                for (&id, &value) in ids.iter().zip(&values[start..start + n]) {
+                    if value != i64::MIN {
+                        let total = &mut totals[id as usize];
+                        *total = total.wrapping_add(value);
+                    }
+                }
+            }
+        }
+        (groups, sums)
+    });
+    let mut parts = parts.into_iter();
+    let (mut groups, mut sums) = parts.next().unwrap();
+    for (other, partials) in parts {
+        for (a, b) in groups.iter_mut().zip(other) {
+            if b.count == 0 { continue; }
+            a.first = a.first.min(b.first);
+            a.last = b.last;
+            a.count += b.count;
+        }
+        for (totals, partial) in sums.iter_mut().zip(partials) {
+            for (a, &b) in totals.iter_mut().zip(&partial) { *a = a.wrapping_add(b); }
+        }
+    }
+    let mut active: Vec<_> = (0..domain).filter(|&i| groups[i].count != 0).collect();
+    active.sort_unstable_by_key(|&i| groups[i].first);
+    let mut states = Vec::new();
+    for id in active {
+        let group = groups[id];
+        let mut totals = sums.iter();
+        states.clear();
+        states.extend_from_slice(template);
+        for (state, (column, _)) in states.iter_mut().zip(inputs) {
+            match &mut state.0 {
+                State::Count(n) => *n += group.count,
+                State::SumInt { total, .. } => *total = total.wrapping_add(totals.next().unwrap()[id]),
+                State::First { .. } => state.push(column, None, group.first)?,
+                State::Last { .. } => state.push(column, None, group.last)?,
+                _ => unreachable!(),
+            }
+        }
+        emit(group.first, &mut states);
+    }
+    Ok(true)
+}
+
 /// Keep one ordered aggregate state per large group in this part. Small
 /// groups pay only for their rows until the final pass. A batch continues
 /// the same state, so it introduces no new floating-point combine boundary.
@@ -622,10 +712,14 @@ pub(super) fn grouped_states(
     len: usize,
     inputs: &[(Column, Option<Column>)],
     template: &[AggState],
+    threads: usize,
     mut emit: impl FnMut(usize, &mut Vec<AggState>),
 ) -> Result<(), QError> {
     use ops::reduce::Rows;
     use std::collections::HashMap;
+    if let [key] = keys && direct_partials(key, len, inputs, template, threads, &mut emit)? {
+        return Ok(());
+    }
     let push = |states: &mut [AggState], rows: &[usize], tail: bool| -> Result<(), QError> {
         for (state, (a, b)) in states.iter_mut().zip(inputs) {
             // A nonempty suffix always remains. Only it can contain the final cell.
@@ -664,6 +758,44 @@ pub(super) fn grouped_states(
         emit(rep, &mut states);
     }
     Ok(())
+}
+
+#[test]
+fn direct_partition_groups_preserve_first_last_order_nulls_and_wrapped_totals() {
+    let n = 196_673;
+    let raw: Vec<_> = [3, i64::MIN, 1, 3, -2, 1, 0].into_iter().cycle().take(n).collect();
+    let keys = Column::Longs(raw.clone().into());
+    let amounts = Column::Longs([i64::MAX, 1, 0, i64::MIN, 2, -3, 1 << 62].into_iter().cycle().take(n).collect());
+    let seq = Column::Longs((0..n as i64).collect());
+    let inputs = vec![
+        (amounts.clone(), None), (amounts, None), (seq.clone(), None),
+        (seq.clone(), None), (seq, None),
+    ];
+    let template: Vec<_> = [FastAggKind::Count, FastAggKind::Sum, FastAggKind::Sum, FastAggKind::First, FastAggKind::Last]
+        .into_iter().zip(&inputs).map(|(kind, (col, _))| AggState::new(kind, col, None).unwrap()).collect();
+    let mut expected: Vec<(usize, Vec<AggState>)> = Vec::new();
+    for (i, key) in raw.iter().enumerate() {
+        let id = expected.iter().position(|(rep, _)| raw[*rep] == *key).unwrap_or_else(|| {
+            expected.push((i, template.clone()));
+            expected.len() - 1
+        });
+        for (state, (col, _)) in expected[id].1.iter_mut().zip(&inputs) {
+            state.push(col, None, i).unwrap();
+        }
+    }
+    for threads in [1, 4] {
+        let mut pos = 0;
+        let ok = direct_partials(&keys, n, &inputs, &template, threads, &mut |rep, states| {
+            assert_eq!(rep, expected[pos].0);
+            assert_eq!(states.len(), template.len());
+            for (got, want) in states.drain(..).zip(&expected[pos].1) {
+                assert!(got.finish().identical(&want.clone().finish()));
+            }
+            pos += 1;
+        }).unwrap();
+        assert!(ok);
+        assert_eq!(pos, expected.len());
+    }
 }
 
 #[test]
