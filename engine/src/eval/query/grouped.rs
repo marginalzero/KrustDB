@@ -226,6 +226,8 @@ pub(in crate::eval) enum GroupAgg<'a> {
     SumMulFloatFloat(&'a [f64], &'a [f64], bool),
     SumMulLongLong(&'a [i64], &'a [i64]),
     WavgLongFloat(&'a [i64], &'a [f64]),
+    WavgLongLong(&'a [i64], &'a [i64]),
+    WsumLongLong(&'a [i64], &'a [i64]),
     VarFloat(&'a [f64], bool, bool),
     VarLong(&'a [i64], bool, bool),
     MedFloat(&'a [f64]),
@@ -236,6 +238,83 @@ pub(in crate::eval) enum GroupAgg<'a> {
     CountDistinctSym(&'a [Sym]),
     First(&'a Column),
     Last(&'a Column),
+}
+
+// The generic long-pair fold is ordered. Preserve its exact floating
+// point rounding by never merging independently rounded worker partials.
+fn group_threads(aggs: &[GroupAgg<'_>], limit: usize) -> usize {
+    if aggs.iter().any(|a| matches!(a, GroupAgg::WavgLongLong(..) | GroupAgg::WsumLongLong(..))) {
+        1
+    } else {
+        pool::query_threads(limit)
+    }
+}
+
+// A worker may reduce a whole group independently without changing
+// floating-point addition order. Limit the number of runs so shuffled
+// input can fall through after inspecting only a short prefix.
+fn ordered_runs(keys: &Column, aggs: &[GroupAgg<'_>], workers: usize) -> Option<(Vec<usize>, Vec<Column>)> {
+    use std::{collections::BTreeMap, ops::Range};
+    fn spans<T: Ord + Copy>(keys: &[T]) -> Option<Vec<Vec<Range<usize>>>> {
+        let max_runs = keys.len().div_ceil(BLOCK).min(4096);
+        let mut groups = BTreeMap::<T, Vec<Range<usize>>>::new();
+        let mut start = 0;
+        for (i, run) in keys.chunk_by(|a, b| a == b).enumerate() {
+            if i == max_runs { return None; }
+            groups.entry(run[0]).or_default().push(start..start + run.len());
+            start += run.len();
+        }
+        Some(groups.into_values().collect())
+    }
+
+    if keys.len() < 65_536 { return None; }
+    let groups = match keys {
+        Column::Symbols(v) => spans(&v[..])?,
+        Column::Longs(v) => spans(&v[..])?,
+        Column::Ints(v) => spans(&v[..])?,
+        _ => return None,
+    };
+    let bytes = aggs.iter().map(AggBuf::slot_bytes).fold(0usize, usize::saturating_add);
+    if !crate::memory::fits_scratch(bytes.saturating_mul(groups.len()).saturating_mul(2)) { return None; }
+    let partial = pool::map_chunks(groups.len(), 1, 1, workers, |range| {
+        let mut buffers: Vec<_> = aggs.iter().map(|spec| AggBuf::new_sized(spec, range.len())).collect();
+        let mut ids = [0; BLOCK];
+        for (slot, runs) in groups[range].iter().enumerate() {
+            ids.fill(slot as u32);
+            for run in runs {
+                for start in (run.clone()).step_by(BLOCK) {
+                    let n = (run.end - start).min(BLOCK);
+                    for (buf, spec) in buffers.iter_mut().zip(aggs) {
+                        buf.update_block_contig(spec, &ids[..n], start);
+                    }
+                }
+            }
+        }
+        buffers
+    });
+    let mut iter = partial.into_iter();
+    let mut buffers = iter.next()?;
+    for part in iter {
+        for (buf, other) in buffers.iter_mut().zip(part) { buf.append_disjoint(other); }
+    }
+    let order: Vec<_> = (0..groups.len()).collect();
+    let columns = buffers.into_iter().zip(aggs).map(|(buf, agg)| buf.finish(agg, &order)).collect();
+    let reps = groups.iter().map(|runs| runs[0].start).collect();
+    Some((reps, columns))
+}
+
+fn weighted_block<const N: usize>(
+    out: &mut [FloatSums<N>], gids: &[u32], weights: &[i64], values: &[i64], terms: impl Fn(f64, f64) -> [f64; N],
+) {
+    // Contiguous groups can feed the vector reduction directly. Other
+    // layouts update a single state for each row without gathering inputs.
+    if let Some(&g) = gids.first() && gids.iter().all(|&id| id == g) {
+        out[g as usize].add_long_pairs(weights, values, terms);
+    } else {
+        for ((&g, &w), &v) in gids.iter().zip(weights).zip(values) {
+            out[g as usize].push_long_pair(w, v, &terms);
+        }
+    }
 }
 
 /// Compact per-column state vector indexed by dense group ID `0..num_groups`.
@@ -265,8 +344,8 @@ impl AggBuf {
         match spec {
             GroupAgg::Count | GroupAgg::SumLong(_) | GroupAgg::SumInt(_) | GroupAgg::SumMulLongLong(..) => 8,
             GroupAgg::SumFloat(_) | GroupAgg::SumMulFloatLong(..) | GroupAgg::SumMulFloatFloat(..)
-            | GroupAgg::AvgFloat(_) | GroupAgg::AvgLong(_) => size_of::<FloatSums<1>>(),
-            GroupAgg::WavgLongFloat(..) => size_of::<FloatSums<2>>(),
+            | GroupAgg::AvgFloat(_) | GroupAgg::AvgLong(_) | GroupAgg::WsumLongLong(..) => size_of::<FloatSums<1>>(),
+            GroupAgg::WavgLongFloat(..) | GroupAgg::WavgLongLong(..) => size_of::<FloatSums<2>>(),
             GroupAgg::VarFloat(..) | GroupAgg::VarLong(..) => size_of::<VarState>(),
             GroupAgg::MedFloat(_) => size_of::<Vec<f64>>(),
             GroupAgg::CorLongLong(..) | GroupAgg::CorFloatFloat(..) => size_of::<CorState>(),
@@ -285,13 +364,13 @@ impl AggBuf {
             GroupAgg::SumInt(_) => Self::SumInt(vec![0; size]),
             GroupAgg::SumFloat(_)
             | GroupAgg::SumMulFloatLong(..)
-            | GroupAgg::SumMulFloatFloat(..) => Self::SumFloat(vec![FloatSums::default(); size]),
+            | GroupAgg::SumMulFloatFloat(..) | GroupAgg::WsumLongLong(..) => Self::SumFloat(vec![FloatSums::default(); size]),
             GroupAgg::AvgFloat(_) | GroupAgg::AvgLong(_) => Self::Avg(vec![FloatSums::default(); size]),
             GroupAgg::MinLong(_) => Self::MinLong(vec![(i64::MAX, false); size]),
             GroupAgg::MaxLong(_) => Self::MaxLong(vec![(i64::MIN + 1, false); size]),
             GroupAgg::MinFloat(_) => Self::MinFloat(vec![(f64::INFINITY, false); size]),
             GroupAgg::MaxFloat(_) => Self::MaxFloat(vec![(f64::NEG_INFINITY, false); size]),
-            GroupAgg::WavgLongFloat(..) => Self::Wavg(vec![FloatSums::default(); size]),
+            GroupAgg::WavgLongFloat(..) | GroupAgg::WavgLongLong(..) => Self::Wavg(vec![FloatSums::default(); size]),
             GroupAgg::VarFloat(_, sample, sqrt) | GroupAgg::VarLong(_, sample, sqrt) => {
                 Self::Var(vec![VarState::default(); size], *sample, *sqrt)
             }
@@ -495,6 +574,14 @@ impl AggBuf {
                         }
                     }
                 }
+            }
+            (Self::Wavg(out), GroupAgg::WavgLongLong(ws, vs)) => {
+                let end = base + gids.len();
+                weighted_block(out, gids, &ws[base..end], &vs[base..end], |w, v| [w * v, w]);
+            }
+            (Self::SumFloat(out), GroupAgg::WsumLongLong(ws, vs)) => {
+                let end = base + gids.len();
+                weighted_block(out, gids, &ws[base..end], &vs[base..end], |w, v| [w * v]);
             }
             (Self::Wavg(out), GroupAgg::WavgLongFloat(ws, vs)) => {
                 let wslice = &ws[base..base + gids.len()];
@@ -727,6 +814,16 @@ impl AggBuf {
                             *slot = slot.wrapping_add(p);
                         }
                     }
+                }
+            }
+            (Self::Wavg(out), GroupAgg::WavgLongLong(ws, vs)) => {
+                for (&g, &r) in gids.iter().zip(rows) {
+                    out[g as usize].push_long_pair(ws[r], vs[r], |w, v| [w * v, w]);
+                }
+            }
+            (Self::SumFloat(out), GroupAgg::WsumLongLong(ws, vs)) => {
+                for (&g, &r) in gids.iter().zip(rows) {
+                    out[g as usize].push_long_pair(ws[r], vs[r], |w, v| [w * v]);
                 }
             }
             (Self::Wavg(out), GroupAgg::WavgLongFloat(ws, vs)) => {
@@ -2209,7 +2306,7 @@ impl Database {
 
         let mut aggs = Vec::with_capacity(plan.columns.len());
         for (_, node) in &plan.columns {
-            let Some(agg) = self.parse_group_agg(session, node, &schema, &find_agg_col) else {
+            let Some(agg) = self.parse_group_agg(session, node, &schema, &find_agg_col, true) else {
                 return Ok(None);
             };
             aggs.push(agg);
@@ -2234,7 +2331,7 @@ impl Database {
 
         let domain = dkey.domain();
         let words = domain.div_ceil(64);
-        let threads = pool::query_threads(self.worker_limit);
+        let threads = group_threads(&aggs, self.worker_limit);
         let bytes_per_thread: usize = aggs
             .iter()
             .map(|a| domain.saturating_mul(AggBuf::slot_bytes(a)))
@@ -2450,7 +2547,7 @@ impl Database {
         }
         let mut aggs = Vec::with_capacity(plan.columns.len());
         for (_, node) in &plan.columns {
-            let Some(agg) = self.parse_group_agg(session, node, &schema, &find_col) else {
+            let Some(agg) = self.parse_group_agg(session, node, &schema, &find_col, true) else {
                 return Ok(None);
             };
             aggs.push(agg);
@@ -2464,7 +2561,15 @@ impl Database {
             return Ok(None);
         }
 
-        let threads = pool::query_threads(self.worker_limit);
+        let threads = group_threads(&aggs, self.worker_limit);
+        if rows.is_none()
+            && let [(_, key)] = by_cols
+            && aggs.iter().any(|a| matches!(a, GroupAgg::WavgLongLong(..) | GroupAgg::WsumLongLong(..)))
+            && let Some((reps, output)) = ordered_runs(key, &aggs, pool::query_threads(self.worker_limit))
+        {
+            let key_side = build_sorted_key_side(by_cols, &reps, plan.by_as_dict)?;
+            return Self::finish_grouped_output(plan, key_side, output).map(Some);
+        }
 
         if rows.is_none()
             && let [(name, key)] = by_cols
@@ -2765,6 +2870,7 @@ impl Database {
         node: &Node,
         schema: &[String],
         find_col: &impl Fn(&Node) -> Option<&'a Column>,
+        ordered: bool,
     ) -> Option<GroupAgg<'a>> {
         let Expr::Apply(callable, args) = &node.expr else {
             return None;
@@ -2835,6 +2941,7 @@ impl Database {
                 }
             }
             (Builtin::Wsum, [w, v]) => match (find_col(w)?, find_col(v)?) {
+                (Column::Longs(ws), Column::Longs(vs)) if ordered => Some(GroupAgg::WsumLongLong(ws, vs)),
                 (Column::Longs(ls), Column::Floats(fs)) => {
                     Some(GroupAgg::SumMulFloatLong(fs, ls, false))
                 }
@@ -2847,6 +2954,7 @@ impl Database {
                 _ => None,
             },
             (Builtin::Wavg, [w, v]) => match (find_col(w)?, find_col(v)?) {
+                (Column::Longs(ws), Column::Longs(vs)) if ordered => Some(GroupAgg::WavgLongLong(ws, vs)),
                 (Column::Longs(ws), Column::Floats(vs)) => Some(GroupAgg::WavgLongFloat(ws, vs)),
                 _ => None,
             },

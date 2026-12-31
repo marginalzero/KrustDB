@@ -183,6 +183,29 @@ fn select_naming_limits_sort_distinct_and_keyed_sources() {
 // ---- C.2: fast aggregates, exec shapes, fby, xgroup, ungroup ---------------
 
 #[test]
+fn integer_weighted_groups_preserve_nulls_infinities_and_lane_order() {
+    let (mut db, mut s) = fresh();
+    eval(&mut db, &mut s, "t:([]g:`a`b`a`b`c`c`d`e`f`f;w:1 0N 2 0N 1 -1 0W 0 0 1;v:9007199254740993 4 0N 7 3 6 0 0W -0W 5)");
+    for filter in ["", " where w>0", " where v<8"] {
+        let direct = format!("select a:w wavg v,b:w wsum v,n:count i by g from t{filter}");
+        let reference = format!("select a:{{x wavg y}}[w;v],b:{{x wsum y}}[w;v],n:count i by g from t{filter}");
+        same(&mut db, &mut s, &direct, &reference);
+    }
+    // Cross the parallel scan threshold with repeated groups, 8-row
+    // tails and large cancellation terms that are sensitive to regrouping.
+    eval(&mut db, &mut s, "n:til 131089;t:([]g:n div 20000;k:n mod 3;s:`c`a`b (n div 20000) mod 3;w:131089#1 2 3 4 0N 6 7 8 9;v:131089#9007199254740993 13 -9007199254740993 7 8 2 0N)");
+    for key in ["g", "k", "g,k", "s"] {
+        for filter in ["", " where w>2"] {
+            let direct = format!("-8!select a:w wavg v,b:w wsum v by {key} from t{filter}");
+            let reference = format!("-8!select a:{{x wavg y}}[w;v],b:{{x wsum y}}[w;v] by {key} from t{filter}");
+            same(&mut db, &mut s, &direct, &reference);
+        }
+    }
+    same(&mut db, &mut s, "-8!select a:w wavg v,z:w wsum v,f:first v,l:last v,n:count i by s from t",
+        "-8!select a:{x wavg y}[w;v],z:{x wsum y}[w;v],f:first v,l:last v,n:count i by s from t");
+}
+
+#[test]
 fn grouping_fast_aggs_exec_fby_xgroup_and_ungroup() {
     let (mut db, mut s) = fresh();
     eval(
