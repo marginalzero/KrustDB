@@ -1,35 +1,72 @@
-//! Point reads for a short list of winning rows. Keep input blocks, not
-//! per-query scalar results, within the same budget as the text scanner.
-use super::{Archive, Page, Result, Row, SqlValue};
-use crate::{encoded::{self, BlockCache, BlockKey}, fs::RealFs};
-use std::path::Path;
+//! Point reads for a short list of winning rows. Each file is opened
+//! lazily on its first block miss. Keep its directory and current block
+//! while gathering this column, even with the retained cache disabled.
+use super::{Archive, Batch, Field, Page, Result, Row, Scalar, SqlValue, pool};
+use crate::{
+    encoded::{BlockCache, BlockKey, LogicalContents, ReadStats},
+    fs::{Fd, FileSystem, OpenMode, RealFs},
+};
+use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
-fn read(cache: &BlockCache, path: &Path, at: usize, n: usize) -> Result<Vec<u8>> {
-    // Logical blocks are independent of the source codec or block size.
-    // This handle owns an immutable archive. Version zero is disjoint
-    // from the nonzero physical file versions used by encoded::visit.
-    let unit = if path.extension().is_some_and(|ext| ext == "str") { 1 << 14 } else { 1 << 16 };
-    let end = at.checked_add(n).ok_or("invalid projection range")?;
-    let mut out = Vec::new();
-    for block in at / unit..end.div_ceil(unit) {
-        let base = block * unit;
-        let key = BlockKey { path: path.to_owned(), version: 0, block };
-        let (bytes, _) = cache.get_or_decode(key, || {
-            let (bytes, _) = encoded::read_with(&BlockCache::new(0), &mut RealFs::new(), path, None,
-                base as u64, Some(unit as u64))?;
-            Ok(bytes)
-        }).map_err(|e| format!("{}: {e}", path.display()))?;
-        let span = at.saturating_sub(base)..(end - base).min(unit);
-        out.extend_from_slice(bytes.get(span).ok_or("truncated projection vector")?);
-    }
-    Ok(out)
+struct Vector<'a> {
+    cache: &'a BlockCache,
+    path: PathBuf,
+    unit: usize,
+    source: Option<(RealFs, Fd, LogicalContents)>,
+    last: Option<(usize, Arc<[u8]>)>,
 }
 
-fn width(cache: &BlockCache, path: &Path) -> Result<Option<usize>> {
-    Ok(match read(cache, path, 0, 4)?[..] {
-        [0xfe, 0x20, tag @ 4..=7, 0] => Some(1 << (tag - 4)),
-        _ => None,
-    })
+impl<'a> Vector<'a> {
+    fn new(cache: &'a BlockCache, path: PathBuf) -> Self {
+        let unit = if path.extension().is_some_and(|ext| ext == "str") { 1 << 14 } else { 1 << 16 };
+        Self { cache, path, unit, source: None, last: None }
+    }
+
+    fn block(&mut self, block: usize) -> Result<&[u8]> {
+        if self.last.as_ref().is_none_or(|(i, _)| block != *i) {
+            // Version zero is reserved for the archive's immutable logical
+            // blocks, independent of the physical codec and block size.
+            let key = BlockKey { path: self.path.clone(), version: 0, block };
+            let (bytes, _) = self.cache.get_or_decode(key, || {
+                if self.source.is_none() {
+                    let mut fs = RealFs::new();
+                    let fd = fs.open(&self.path, OpenMode::Read)?;
+                    let len = fs.file_len(fd)?;
+                    let view = LogicalContents::open(&mut fs, fd, len, None, &mut ReadStats::default())?;
+                    self.source = Some((fs, fd, view));
+                }
+                let (fs, fd, view) = self.source.as_mut().unwrap();
+                view.read_unit(fs, *fd, &self.path, block, self.unit)
+            }).map_err(|e| format!("{}: {e}", self.path.display()))?;
+            self.last = Some((block, bytes));
+        }
+        Ok(&self.last.as_ref().unwrap().1)
+    }
+
+    fn read(&mut self, at: usize, n: usize) -> Result<Cow<'_, [u8]>> {
+        let unit = self.unit;
+        let end = at.checked_add(n).ok_or("invalid projection range")?;
+        if n == 0 { return Ok(Cow::Borrowed(&[])); }
+        if at / unit == (end - 1) / unit {
+            let bytes = self.block(at / unit)?;
+            let start = at % unit;
+            return Ok(Cow::Borrowed(bytes.get(start..start + n).ok_or("truncated projection vector")?));
+        }
+        let mut out = Vec::with_capacity(n.min(unit));
+        for block in at / unit..end.div_ceil(unit) {
+            let base = block * unit;
+            let span = at.saturating_sub(base)..(end - base).min(unit);
+            out.extend_from_slice(self.block(block)?.get(span).ok_or("truncated projection vector")?);
+        }
+        Ok(Cow::Owned(out))
+    }
+
+    fn width(&mut self) -> Result<Option<usize>> {
+        Ok(match self.read(0, 4)?[..] {
+            [0xfe, 0x20, tag @ 4..=7, 0] => Some(1 << (tag - 4)),
+            _ => None,
+        })
+    }
 }
 
 fn number(cell: &[u8]) -> i64 {
@@ -46,40 +83,87 @@ impl Archive {
     pub(super) fn leading_block(&self, row: Row, col: usize) -> Result<Option<Vec<i64>>> {
         let cache = &self.index.as_ref().unwrap().blocks;
         let path = self.root.join(row.part().to_string()).join(col.to_string());
-        let Some(w) = width(cache, &path)? else { return Ok(None); };
+        let mut vector = Vector::new(cache, path);
+        let Some(w) = vector.width()? else { return Ok(None); };
         let n = super::BLOCK_ROWS.min(self.rows[row.part()] - row.offset());
-        let bytes = read(cache, &path, 16 + row.offset() * w, n * w)?;
+        let bytes = vector.read(16 + row.offset() * w, n * w)?;
         Ok(Some(bytes.chunks_exact(w).map(number).collect()))
     }
 
-    pub(super) fn gather(&self, row: Row, c: usize) -> Result<SqlValue> {
-        let p = row.part();
-        let i = row.offset();
+    fn project(&self, p: usize, c: usize, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) -> Result<()> {
         let text = self.columns[c].1;
         let path = self.root.join(p.to_string()).join(c.to_string());
         let cache = &self.index.as_ref().expect("indexed projection").blocks;
-        let full = || {
-            let page = Page::load(&path, self.rows[p], text, false)?;
-            if text {
-                Ok(SqlValue::Varchar(std::str::from_utf8(page.string(i)).unwrap().to_owned()))
-            } else {
-                Ok(SqlValue::BigInt(page.values.get(i)))
-            }
-        };
-        let Some(w) = width(cache, &path)? else { return full(); };
-        let value = number(&read(cache, &path, 16 + i * w, w)?);
-        if !text { return Ok(SqlValue::BigInt(value)); }
-        if !(0..self.rows[p] as i64).contains(&value) { return Err("invalid dictionary index".into()); }
-        let off = path.with_extension("off");
-        let data = path.with_extension("str");
-        if read(cache, &off, 0, 4)? != [0xfe, 0x20, 6, 0] || read(cache, &data, 0, 4)? != [0xfe, 0x20, 4, 0] {
-            return full();
+        let mut values = Vector::new(cache, path);
+        let mut dict = text.then(|| (
+            Vector::new(cache, values.path.with_extension("off")),
+            Vector::new(cache, values.path.with_extension("str")),
+        ));
+        let mut width = values.width()?;
+        if let Some((off, data)) = &mut dict && width.is_some()
+            && (off.width()? != Some(4) || data.width()? != Some(1))
+        {
+            width = None;
         }
-        let offsets = read(cache, &off, 16 + 4 * value as usize, 8)?;
-        let start = i32::from_le_bytes(offsets[..4].try_into().unwrap());
-        let end = i32::from_le_bytes(offsets[4..].try_into().unwrap());
-        if start < 0 || end < start { return Err("invalid dictionary offsets".into()); }
-        let bytes = read(cache, &data, 16 + start as usize, (end - start) as usize)?;
-        Ok(SqlValue::Varchar(String::from_utf8(bytes).map_err(|_| "invalid dictionary UTF-8")?))
+        let Some(w) = width else {
+            let page = Page::load(&values.path, self.rows[p], text, false)?;
+            for i in offsets {
+                out.push(if text {
+                    SqlValue::Varchar(std::str::from_utf8(page.string(i)).unwrap().to_owned())
+                } else {
+                    SqlValue::BigInt(page.values.get(i))
+                });
+            }
+            return Ok(());
+        };
+        for i in offsets {
+            let value = number(&values.read(16 + i * w, w)?);
+            let Some((off, data)) = &mut dict else {
+                out.push(SqlValue::BigInt(value));
+                continue;
+            };
+            if !(0..self.rows[p] as i64).contains(&value) { return Err("invalid dictionary index".into()); }
+            let span = off.read(16 + 4 * value as usize, 8)?;
+            let start = i32::from_le_bytes(span[..4].try_into().unwrap());
+            let end = i32::from_le_bytes(span[4..].try_into().unwrap());
+            if start < 0 || end < start { return Err("invalid dictionary offsets".into()); }
+            let bytes = data.read(16 + start as usize, (end - start) as usize)?;
+            out.push(SqlValue::Varchar(String::from_utf8(bytes.into_owned()).map_err(|_| "invalid dictionary UTF-8")?));
+        }
+        Ok(())
     }
+
+    pub(super) fn gather(&self, row: Row, c: usize) -> Result<SqlValue> {
+        let mut result = Vec::with_capacity(1);
+        self.project(row.part(), c, std::iter::once(row.offset()), &mut result)?;
+        Ok(result.pop().unwrap())
+    }
+}
+
+// The small row permutation is shared by all projections. Within one
+// column, read each partition in physical order, then restore SQL order.
+pub(super) fn columns(
+    store: &Archive, batches: &[Batch], fields: &[Field], rows: &[Row],
+) -> Result<Vec<Vec<SqlValue>>> {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_unstable_by_key(|&i| rows[i]);
+    let columns = pool::collect_parallel(fields.len(), |i| {
+        let x = fields[i].input().unwrap();
+        let &(Scalar::Number(c, _) | Scalar::Text(c)) = x else { unreachable!() };
+        let mut values = Vec::with_capacity(rows.len());
+        for group in order.chunk_by(|&a, &b| rows[a].part() == rows[b].part()) {
+            let p = rows[group[0]].part();
+            if batches[p].pages[c].is_some() {
+                for &i in group { values.push(x.at(batches, rows[i]).output()?); }
+            } else {
+                store.project(p, c, group.iter().map(|&i| rows[i].offset()), &mut values)?;
+            }
+        }
+        Ok::<_, String>(values)
+    });
+    let mut result: Vec<_> = rows.iter().map(|_| Vec::with_capacity(fields.len())).collect();
+    for column in columns {
+        for (&i, value) in order.iter().zip(column?) { result[i].push(value); }
+    }
+    Ok(result)
 }

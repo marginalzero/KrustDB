@@ -85,6 +85,51 @@ fn top_k_replays_only_winning_groups_and_preserves_duplicate_rows() {
 }
 
 #[test]
+fn wide_projections_restore_rank_order_across_files_and_compression_blocks() {
+    use krustdb_engine::encoded::{self, Codec, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 items\n4 4\nid long\nlabel text\nprice long\nkind long\n").unwrap();
+    for part in 0..2 {
+        let p = root.join(part.to_string());
+        fs::create_dir(&p).unwrap();
+        let write = |file: &str, col: Column, block_log| {
+            let codec = if part == 0 { Codec::Lz4 } else { Codec::Zstd };
+            let opts = Options { block_log, codec, level: 1, encrypt: false };
+            let data = storage::encode(&Value::Vector(col)).unwrap();
+            fs::write(p.join(file), encoded::encode(&data, &opts, None).unwrap()).unwrap();
+        };
+        let ids = if part == 0 { vec![4, 8, 2, 6] } else { vec![5, 3, 7, 1] };
+        write("0", Column::Ints(ids.into()), 16);
+        write("1", Column::Bytes(vec![1, 2, 3, 0].into()), 16);
+        let strings = ["".to_owned(), "a".repeat(16_367), "é".repeat(10_000), format!("last-{part}")];
+        let mut offsets = vec![0];
+        for s in &strings { offsets.push(offsets.last().unwrap() + s.len() as i32); }
+        write("1.off", Column::Ints(offsets.into()), 16);
+        write("1.str", Column::Bytes(strings.concat().into_bytes().into()), if part == 0 { 14 } else { 12 });
+        write("2", Column::Longs(vec![i64::MIN + 5, 2, 4, 6].into()), 16);
+        write("3", Column::Shorts(vec![-2, 3, 7, 9].into()), 16);
+    }
+    let queries = [
+        "SELECT * FROM items ORDER BY id DESC LIMIT 6 OFFSET 1",
+        "SELECT label,price,kind FROM items ORDER BY id LIMIT 1",
+        "SELECT * FROM items WHERE id=0 LIMIT 3",
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| plain.query(q).unwrap()).collect();
+    Archive::build_index(root).unwrap();
+    for capacity in [0, 1024, 1 << 20] {
+        let mut db = Archive::open(root, capacity).unwrap();
+        for _ in 0..2 {
+            for (sql, want) in queries.iter().zip(&expected) {
+                assert_eq!(&db.query(sql).unwrap(), want);
+                assert!(db.cached_bytes() <= capacity);
+            }
+        }
+    }
+}
+
+#[test]
 fn projection_filtering_early_dates_and_empty_windows() {
     let dir = fixture();
     let mut db = Archive::open(dir.path(), 0).unwrap();

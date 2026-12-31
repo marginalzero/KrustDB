@@ -548,6 +548,9 @@ fn materialize(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut best
     if store.index.is_some() && best.len() <= 32
         && visible.iter().all(|f| matches!(f, Field::Key(Scalar::Number(_, 0) | Scalar::Text(_))))
     {
+        if visible.len() >= best.len().min(pool::query_threads(0)).max(2) {
+            return gather::columns(store, batches, visible, &best);
+        }
         return pool::collect_parallel(best.len(), |i| {
             let r = best[i];
             visible.iter().map(|f| {

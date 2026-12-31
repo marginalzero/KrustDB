@@ -733,6 +733,27 @@ fn visit_open(
 
 pub(crate) struct LogicalContents { pub len:u64, directory:Option<Directory> }
 impl LogicalContents {
+    /// Read one immutable archive cache unit. When the physical and
+    /// logical blocks coincide, decode directly into the cache payload.
+    /// Other block sizes use the normal range visitor.
+    #[cfg(feature = "sql")]
+    pub(crate) fn read_unit(&self, fs: &mut dyn FileSystem, fd: Fd, path: &Path, index: usize, unit: usize) -> io::Result<Vec<u8>> {
+        let at = index.checked_mul(unit).ok_or_else(|| defect(Defect::Truncated))? as u64;
+        if at >= self.len { return Ok(Vec::new()); }
+        let len = (self.len - at).min(unit as u64) as usize;
+        let Some(dir) = &self.directory else { return read_exact_at(fs, fd, at, len); };
+        if dir.options.block_size() == unit {
+            let block = dir.blocks[index];
+            let bytes = read_exact_at(fs, fd, block.offset, block.len as usize)?;
+            if block.codec == Codec::Raw && !block.encrypted && bytes.len() == len { return Ok(bytes); }
+            return dir.decode(index, &bytes);
+        }
+        let mut bytes = Vec::with_capacity(len);
+        self.visit(&BlockCache::new(0), fs, fd, path, at, Some(len as u64),
+            &mut |chunk| { bytes.extend_from_slice(chunk); Ok(()) }, &mut ReadStats::default())?;
+        Ok(bytes)
+    }
+
     /// Queue the physical input for a sparse, ordered set of logical ranges.
     /// The regular read path still checks and decodes every requested block.
     #[cfg(all(feature = "sql", target_os = "linux"))]
