@@ -178,6 +178,24 @@ impl Archive {
 
     fn project(&self, p: usize, c: usize, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) -> Result<()> {
         let text = self.columns[c].1;
+        fn from_page(page: &Page, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) {
+            for i in offsets {
+                out.push(if page.text.is_some() {
+                    SqlValue::Varchar(std::str::from_utf8(page.string(i)).unwrap().to_owned())
+                } else {
+                    SqlValue::BigInt(page.values.get(i))
+                });
+            }
+        }
+        // A preceding query can leave a complete column in the page
+        // cache even when the current sort has not fetched it. A window
+        // or an offsets-only dictionary is not a complete projection.
+        if let Some((page, _)) = self.pages.get(&(p, c)) && page.window.is_none()
+            && page.text.as_ref().is_none_or(|dict| dict.bytes.is_some())
+        {
+            from_page(page, offsets, out);
+            return Ok(());
+        }
         let path = self.root.join(p.to_string()).join(c.to_string());
         let cache = &self.blocks;
         let mut values = Vector::new(cache, path);
@@ -194,13 +212,7 @@ impl Archive {
         }
         let Some(w) = width else {
             let page = Page::load(&values.path, self.rows[p], text, false)?;
-            for i in offsets {
-                out.push(if text {
-                    SqlValue::Varchar(std::str::from_utf8(page.string(i)).unwrap().to_owned())
-                } else {
-                    SqlValue::BigInt(page.values.get(i))
-                });
-            }
+            from_page(&page, offsets, out);
             return Ok(());
         };
         for i in offsets {

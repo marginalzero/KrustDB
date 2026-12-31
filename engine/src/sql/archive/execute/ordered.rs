@@ -8,7 +8,7 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 /// Start with the partitions whose leading order key could rank first.
 /// After each wave the kth row proves which partitions can be discarded.
 /// Keep equal bounds for secondary keys and for approximate text prefixes.
-fn partitions(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result<Option<Vec<Row>>> {
+fn partitions(store: &mut Archive, plan: &Plan, batches: &mut [Batch], clustered: bool) -> Result<Option<Vec<Row>>> {
     let Some(&(field, desc)) = plan.order.first() else { return Ok(None); };
     let cap = plan.skip.saturating_add(plan.take);
     if batches.len() < 2 || !(1..=4096).contains(&cap) { return Ok(None); }
@@ -34,7 +34,7 @@ fn partitions(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
         .map(|(p, &(lo, hi))| (order(if desc { hi } else { lo }), p)).collect();
     candidates.sort_unstable();
     let mut remaining = candidates.as_slice();
-    let mut batch = pool::query_threads(0).max(1);
+    let mut batch = if clustered { 1 } else { pool::query_threads(0).max(1) };
     let mut best = Vec::new();
     while !remaining.is_empty() {
         let (wave, rest) = remaining.split_at(batch.min(remaining.len()));
@@ -87,8 +87,23 @@ fn matches(batch: &Batch, i: usize, filters: &[(usize, Test)], finders: &[Option
 }
 
 pub(super) fn top(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result<Option<Vec<Row>>> {
-    if let Some(rows) = seek(store, plan)? { return Ok(Some(rows)); }
-    if let Some(rows) = partitions(store, plan, batches)? { return Ok(Some(rows)); }
+    // When numeric partitions are already separated in time or value,
+    // one end partition often supplies the whole filtered page. Avoid
+    // point probes first. If the filter is selective, partitions() expands
+    // the search and still checks the exact boundary after each wave.
+    let clustered = if let Some(&(field, _)) = plan.order.first()
+        && let Field::Key(Scalar::Number(c, _)) = plan.fields[field]
+        && store.rows.len() > 1 && plan.skip.saturating_add(plan.take) <= 128
+        && !plan.filters.is_empty()
+        && plan.filters.iter().all(|(_, t)| matches!(t, Test::Compare(..) | Test::In(..)))
+        && let Some(bounds) = store.column_ranges(c)
+    {
+        bounds.windows(2).all(|w| w[0].1 < w[1].0) || bounds.windows(2).all(|w| w[0].0 > w[1].1)
+    } else {
+        false
+    };
+    if !clustered && let Some(rows) = seek(store, plan)? { return Ok(Some(rows)); }
+    if let Some(rows) = partitions(store, plan, batches, clustered)? { return Ok(Some(rows)); }
     let parts: Vec<_> = (0..batches.len()).collect();
     subset(store, plan, batches, &parts)
 }

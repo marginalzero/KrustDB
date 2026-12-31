@@ -504,6 +504,44 @@ fn numeric_windows_never_supply_unread_rows_to_later_queries() {
 }
 
 #[test]
+fn filtered_order_expands_past_empty_end_partitions_and_reuses_full_projections() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sizes = ["33001"; 6].join(" ");
+    fs::write(root.join("columns"), format!("KrustColumns1 ticks\n{sizes}\nstamp long\nkind long\nprice long\nlabel text\n")).unwrap();
+    for part in 0..6 {
+        let folder = root.join(part.to_string());
+        fs::create_dir(&folder).unwrap();
+        let rows = 33_001;
+        let stamps = (0..rows).map(|i| (5 - part) * rows + i).collect::<Vec<i32>>();
+        let flags = stamps.iter().map(|&t| u8::from(t >= rows && t < 5 * rows && t % 5001 == 0)).collect::<Vec<_>>();
+        let prices = stamps.iter().map(|&t| 7 * t - 81).collect::<Vec<_>>();
+        vector(&folder, "0", Column::Ints(stamps.into()));
+        vector(&folder, "1", Column::Bytes(flags.into()));
+        vector(&folder, "2", Column::Ints(prices.into()));
+        vector(&folder, "3", Column::Bytes(vec![0; rows as usize].into()));
+        vector(&folder, "3.off", Column::Ints(vec![0, 1].into()));
+        vector(&folder, "3.str", Column::Bytes(vec![b'x'].into()));
+    }
+    let ascending: Vec<_> = (33001..5*33001).filter(|i| i%5001 == 0)
+        .map(|i| vec![N(i), N(7 * i - 81), text("x")]).collect();
+    let mut descending = ascending.clone();
+    descending.reverse();
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        for bytes in [0, 65536, 16 << 20] {
+            let mut db = Archive::open(root, bytes).unwrap();
+            db.query("SELECT SUM(price), MIN(label) FROM ticks").unwrap();
+            for (order, expected) in [("DESC", &descending), ("ASC", &ascending), ("DESC", &descending)] {
+                let q = format!("SELECT stamp,price,label FROM ticks WHERE kind = 1 ORDER BY stamp {order} LIMIT 12 OFFSET 4");
+                assert_eq!(db.query(&q).unwrap().rows, expected[4..16]);
+                assert!(db.cached_bytes() <= bytes);
+            }
+        }
+    }
+}
+
+#[test]
 fn ordered_seek_retries_a_sparse_prefix_and_keeps_secondary_ties() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
