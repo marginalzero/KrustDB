@@ -406,6 +406,38 @@ struct Prepared {
     sizes: Vec<bool>,
 }
 
+/// With no ordering or filters the first k distinct values of a
+/// component guarantee at least k distinct tuples. All rows of each
+/// winning tuple therefore have one of those component IDs. This can
+/// exclude entire frames of the remaining keys before we decode them.
+pub(super) fn prefix_matches(ids: &Codes, cap: usize) -> Option<Vec<Vec<u32>>> {
+    if ids.len < 65_536 { return None; }
+    const WIDTH: usize = 8192;
+    let slot = |code: u32| code as usize & (WIDTH - 1);
+    let mut keys = vec![u32::MAX; WIDTH];
+    let mut seen = 0;
+    for &code in ids.ids.iter().flatten().take(4096) {
+        let key = &mut keys[slot(code)];
+        if *key == code { continue; }
+        if *key != u32::MAX { return None; }
+        *key = code;
+        seen += 1;
+        if seen == cap { break; }
+    }
+    if seen < cap { return None; }
+    let keep = |code| keys[slot(code)] == code;
+    pool::collect_parallel(ids.ids.len(), |part| {
+        let page = &ids.ids[part];
+        let job = Work { part, rows: None, range: 0..page.len() };
+        let limit = page.len().div_ceil(128).max(cap);
+        let mut rows = Vec::new();
+        job.visit_matches(page, keep, |row, _| {
+            if rows.len() <= limit { rows.push(row.offset() as u32); }
+        });
+        (rows.len() <= limit).then_some(rows)
+    }).into_iter().collect()
+}
+
 fn can_defer_measures(plan: &Plan) -> bool {
     let cap = plan.skip.saturating_add(plan.take);
     plan.aggregate && !plan.keys.is_empty()
@@ -414,8 +446,11 @@ fn can_defer_measures(plan: &Plan) -> bool {
         && !plan.fields.iter().all(|f| matches!(f, Field::Count | Field::Key(_)))
 }
 
-fn prepare(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Vec<usize>) -> Result<Prepared> {
-    let mut selected: Vec<Option<Vec<u32>>> = vec![None; batches.len()];
+fn prepare(
+    store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Vec<usize>,
+    mut selected: Vec<Option<Vec<u32>>>,
+) -> Result<Prepared> {
+    live.retain(|&p| selected[p].as_ref().is_none_or(|rows| !rows.is_empty()));
     // The immutable index build validated the text and its UTF-8 boundaries.
     // Byte lengths and empty-string checks need only the adjacent offsets.
     let mut sizes = vec![false; store.columns.len()];
@@ -1448,8 +1483,9 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
             return Ok(SqlResult { fields: plan.metadata.clone(), rows });
         }
     }
-    store.indexed_keys(plan, &mut batches)?;
-    let prep = prepare(store, plan, &mut batches, (0..store.rows.len()).collect())?;
+    let mut selected = vec![None; batches.len()];
+    store.indexed_keys(plan, &mut batches, &mut selected)?;
+    let prep = prepare(store, plan, &mut batches, (0..store.rows.len()).collect(), selected)?;
     let rows = if !plan.aggregate {
         let best = best_rows(plan, &batches, &prep.jobs);
         materialize(store, plan, &mut batches, best)?

@@ -167,7 +167,9 @@ impl Archive {
 
     /// Only replace expressions whose semantics depend on equality. The
     /// planner has already bound names, SQL types and output metadata.
-    pub(super) fn indexed_keys(&mut self, plan: &mut Plan, batches: &mut [Batch]) -> Result<()> {
+    pub(super) fn indexed_keys(
+        &mut self, plan: &mut Plan, batches: &mut [Batch], selected: &mut [Option<Vec<u32>>],
+    ) -> Result<()> {
         let Some(index) = &self.index else { return Ok(()); };
         if !plan.aggregate { return Ok(()); }
         // Use precisely the same pruning proof as the predicate pass. Do
@@ -211,8 +213,19 @@ impl Archive {
             if !matches!(t, Test::Text(s, _) if s.is_empty()) { use_ids[*c] = false; }
         }
         for (c, enabled) in use_ids.iter_mut().enumerate() { *enabled &= index.columns[c] & IDS != 0; }
-        for (c, &enabled) in use_ids.iter().enumerate() {
-            if !enabled { continue; }
+        let cap = plan.skip.saturating_add(plan.take);
+        let leading = if self.rows.len() > 1 && (1..=128).contains(&cap)
+            && plan.filters.is_empty() && plan.order.is_empty() && plan.having.is_none()
+            && plan.keys.len() > 1 && plan.fields.iter().all(|f| matches!(f, Field::Key(_) | Field::Count))
+            && plan.keys.iter().all(|k| matches!(k, Scalar::Number(c, _) | Scalar::Text(c) if use_ids[*c]))
+        {
+            match plan.keys[0] {
+                Scalar::Number(c, _) | Scalar::Text(c) => Some(c),
+                _ => None,
+            }
+        } else { None };
+        let others = (0..use_ids.len()).filter(|&c| use_ids[c] && Some(c) != leading);
+        for c in leading.into_iter().chain(others) {
             self.tick = self.tick.wrapping_add(1);
             // Every source partition is nonempty. A vacant frame marks
             // a partition skipped by an earlier range predicate.
@@ -227,6 +240,12 @@ impl Archive {
                 self.cache_codes(c, &codes);
                 codes
             };
+            if leading == Some(c) && let Some(rows) = super::execute::prefix_matches(&codes, cap) {
+                for (i, offsets) in rows.into_iter().enumerate() {
+                    needed[i] = !offsets.is_empty();
+                    selected[i] = Some(offsets);
+                }
+            }
             for b in batches.iter_mut() { b.codes[c] = Some(codes.clone()); }
         }
         for x in plan.keys.iter_mut().chain(plan.fields.iter_mut().filter_map(|f| match f {

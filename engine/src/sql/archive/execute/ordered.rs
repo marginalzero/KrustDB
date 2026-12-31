@@ -40,7 +40,7 @@ fn partitions(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
         if let Some(ranked) = ranked {
             best.extend(ranked);
         } else {
-            let jobs = super::prepare(store, plan, batches, parts)?.jobs;
+            let jobs = super::prepare(store, plan, batches, parts, vec![None; batches.len()])?.jobs;
             best.extend(super::best_rows(plan, batches, &jobs));
         }
         let cmp = |&a: &Row, &b: &Row| row_order(plan, batches, a, b);

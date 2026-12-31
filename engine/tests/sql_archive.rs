@@ -221,6 +221,46 @@ fn rejects_unsupported_queries_and_malformed_dictionaries() {
 }
 
 #[test]
+fn unordered_groups_keep_later_matches_and_reload_excluded_key_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    const NROWS: usize = 65_539;
+    fs::write(root.join("columns"), "KrustColumns1 logdata\n65539 65539 65539\nname text\nkind text\n").unwrap();
+    let mut payload = Vec::new();
+    let mut offsets = vec![0];
+    for i in 0..NROWS {
+        payload.extend_from_slice(i.to_string().as_bytes());
+        offsets.push(payload.len() as i32);
+    }
+    for p in 0..3 {
+        let dir = root.join(p.to_string());
+        fs::create_dir(&dir).unwrap();
+        let names: Vec<i32> = (0..NROWS).map(|i| match p {
+            0 => i.saturating_sub(1) as i32,
+            1 => i as i32,
+            _ => (16 + i % (NROWS - 16)) as i32,
+        }).collect();
+        vector(&dir, "0", Column::Ints(names.into()));
+        vector(&dir, "0.off", Column::Ints(offsets.clone().into()));
+        vector(&dir, "0.str", Column::Bytes(payload.clone().into()));
+        vector(&dir, "1", Column::Bytes((0..NROWS).map(|i| (i % 2) as u8).collect()));
+        vector(&dir, "1.off", Column::Ints(vec![0, 1, 2].into()));
+        vector(&dir, "1.str", Column::Bytes(b"ab".to_vec().into()));
+    }
+    Archive::build_index(root).unwrap();
+    let mut db = Archive::open(root, 8 << 20).unwrap();
+    let counts = "SELECT COUNT(*) FROM logdata GROUP BY name, kind LIMIT 3";
+    assert_eq!(db.query(counts).unwrap().rows, vec![vec![N(2)], vec![N(1)], vec![N(1)]]);
+    // The third partition cannot contain an early tuple. Its kind
+    // codes are still needed by an unrestricted query on the same cache.
+    assert!(db.cached_bytes() < 6 * NROWS * size_of::<u32>());
+    let all = db.query("SELECT kind, COUNT(*) FROM logdata GROUP BY kind ORDER BY kind").unwrap();
+    assert_eq!(all.rows, vec![vec![text("a"), N(98_310)], vec![text("b"), N(98_307)]]);
+    let page = db.query("SELECT name, kind, COUNT(*) FROM logdata GROUP BY name, kind LIMIT 2 OFFSET 1").unwrap();
+    assert_eq!(page.rows, vec![vec![text("0"), text("b"), N(1)], vec![text("1"), text("a"), N(1)]]);
+}
+
+#[test]
 fn clustered_lengths_filter_each_empty_spelling_and_merge_repeated_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
