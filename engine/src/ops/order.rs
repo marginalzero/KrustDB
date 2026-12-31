@@ -2180,15 +2180,17 @@ impl SymFirstPositions {
 // extrema before subtracting them and retain the first duplicate, matching
 // the hash path. Build only for joins large enough to amortize the scan.
 fn dense_hits<T: Copy + Ord + Into<i64> + Sync>(keys: &[T], probes: &[T]) -> Option<Vec<Option<usize>>> {
-    if probes.len() < 4096 || keys.len() > probes.len() / 2 { return None; }
+    if probes.len() < 4096 || keys.len() > probes.len().saturating_mul(2) || keys.len() > u32::MAX as usize {
+        return None;
+    }
     let lo = keys.iter().copied().min()?.into();
     let hi = keys.iter().copied().max()?.into();
-    if hi.abs_diff(lo) >= (keys.len() * 4).min(262_144) as u64 { return None; }
+    if hi.abs_diff(lo) >= keys.len().saturating_mul(4).min(1 << 24) as u64 { return None; }
     let domain = (hi - lo) as usize + 1;
-    if !crate::memory::fits_scratch(domain * size_of::<usize>()) { return None; }
-    let mut index = vec![usize::MAX; domain];
+    if !crate::memory::fits_scratch(domain * size_of::<u32>()) { return None; }
+    let mut index = vec![u32::MAX; domain];
     for (i, &value) in keys.iter().enumerate().rev() {
-        index[(value.into() - lo) as usize] = i;
+        index[(value.into() - lo) as usize] = i as u32;
     }
     let mut hits = vec![None; probes.len()];
     let workers = pool::query_threads(0).min(probes.len() / 32_768).max(1);
@@ -2197,7 +2199,7 @@ fn dense_hits<T: Copy + Ord + Into<i64> + Sync>(keys: &[T], probes: &[T]) -> Opt
             let id = probe.into().wrapping_sub(lo) as u64;
             if id < domain as u64 {
                 let pos = index[id as usize];
-                if pos != usize::MAX { *slot = Some(pos); }
+                if pos != u32::MAX { *slot = Some(pos as usize); }
             }
         }
     });
@@ -3973,6 +3975,15 @@ fn dense_first_hits_preserve_missing_values_and_first_duplicates() {
         assert!(hits.iter().zip(&probes).all(|(&hit, p)| hit == keys.iter().position(|k| k == p)));
     }
     assert!(dense_hits(&[i64::MIN, i64::MAX], &probes).is_none());
+
+    // Similar-sized inputs use the same bounded direct lookup. Leave
+    // holes, place the origin close to the minimum, and repeat keys.
+    let keys: Vec<_> = (0..160_000).map(|i| i64::MIN + 2 * i).chain([i64::MIN, i64::MIN + 6]).collect();
+    let probes: Vec<_> = (0..320_004).rev().map(|i| i64::MIN + i).collect();
+    let hits = dense_hits(&keys, &probes).unwrap();
+    for (i, hit) in hits.into_iter().rev().enumerate() {
+        assert_eq!(hit, (i < 320_000 && i % 2 == 0).then_some(i / 2));
+    }
 }
 
 #[test]

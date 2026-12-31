@@ -608,21 +608,24 @@ pub(crate) fn inner_join(left: &Value, right: &Value, overwrite_nulls: bool) -> 
         right_key_cols.push(rcol);
     }
     let matches = match_first_positions(&left_key_cols, ltable.row_count(), &right_key_cols, rk.row_count())?;
+    // Inner joins have no missing right rows. Build the two gather
+    // vectors once, regardless of the number of columns in the result.
     let mut kept_left = Vec::new();
     let mut kept_right = Vec::new();
     for (l, m) in matches.into_iter().enumerate() {
         if let Some(r) = m {
             kept_left.push(l);
-            kept_right.push(Some(r));
+            kept_right.push(r);
         }
     }
     let mut out_cols: Vec<(String, Column)> = ltable.select_rows(&kept_left).columns().to_vec();
+    let mut replacements = None;
     for (name, rcol) in rv.columns() {
         if let Some((_, existing)) = out_cols.iter_mut().find(|(n, _)| n == name) {
-            *existing = merge_column_lj(existing, rcol, &kept_right, overwrite_nulls)?;
+            let matches = replacements.get_or_insert_with(|| kept_right.iter().copied().map(Some).collect::<Vec<_>>());
+            *existing = merge_column_lj(existing, rcol, matches, overwrite_nulls)?;
         } else {
-            let right_idx: Vec<usize> = kept_right.iter().map(|r| r.expect("matched")).collect();
-            out_cols.push((name.clone(), rcol.select_rows(&right_idx)));
+            out_cols.push((name.clone(), rcol.select_rows(&kept_right)));
         }
     }
     rekey(out_cols, key_count)
