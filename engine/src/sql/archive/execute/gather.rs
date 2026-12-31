@@ -178,6 +178,21 @@ impl Archive {
 
     pub(super) fn project(&self, p: usize, c: usize, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) -> Result<()> {
         let text = self.columns[c].1;
+        // Equal integer bounds prove a constant. Text bounds describe
+        // nonempty prefixes, so only the empty-range sentinel is exact.
+        let bounds = self.index.as_ref().map(|i| i.ranges[c][p]).or_else(|| {
+            self.statistics.as_ref().and_then(|s| s[c].ranges.get(p).copied())
+        });
+        if let Some((lo, hi)) = bounds {
+            if !text && lo == hi {
+                out.extend(offsets.map(|_| SqlValue::BigInt(lo)));
+                return Ok(());
+            }
+            if text && (lo, hi) == (i64::MAX, i64::MIN) {
+                out.extend(offsets.map(|_| SqlValue::Varchar(String::new())));
+                return Ok(());
+            }
+        }
         fn from_page(page: &Page, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) {
             for i in offsets {
                 out.push(if page.text.is_some() {
@@ -205,8 +220,11 @@ impl Archive {
             Vector::new(cache, values.path.with_extension("str")),
         ));
         let mut width = values.width()?;
+        // The index builder validated each dictionary payload. A page
+        // of empty strings needs only the ID and offset vectors.
+        let mut check_payload = self.index.is_some();
         if let Some((off, data)) = &mut dict && width.is_some()
-            && (off.width()? != Some(4) || data.width()? != Some(1))
+            && (off.width()? != Some(4) || (!check_payload && data.width()? != Some(1)))
         {
             width = None;
         }
@@ -215,7 +233,8 @@ impl Archive {
             from_page(&page, offsets, out);
             return Ok(());
         };
-        for i in offsets {
+        let mut offsets = offsets;
+        while let Some(i) = offsets.next() {
             let value = number(&values.read(16 + i * w, w)?);
             let Some((off, data)) = &mut dict else {
                 out.push(SqlValue::BigInt(value));
@@ -226,6 +245,18 @@ impl Archive {
             let start = i32::from_le_bytes(span[..4].try_into().unwrap());
             let end = i32::from_le_bytes(span[4..].try_into().unwrap());
             if start < 0 || end < start { return Err("invalid dictionary offsets".into()); }
+            if end == start {
+                out.push(SqlValue::Varchar(String::new()));
+                continue;
+            }
+            if check_payload {
+                if data.width()? != Some(1) {
+                    let page = Page::load(&values.path, self.rows[p], text, false)?;
+                    from_page(&page, std::iter::once(i).chain(offsets), out);
+                    return Ok(());
+                }
+                check_payload = false;
+            }
             let bytes = data.read(16 + start as usize, (end - start) as usize)?;
             out.push(SqlValue::Varchar(String::from_utf8(bytes.into_owned()).map_err(|_| "invalid dictionary UTF-8")?));
         }

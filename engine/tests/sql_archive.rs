@@ -1676,3 +1676,40 @@ fn substring_endpoints_survive_pruning_of_unrelated_start_blocks() {
         }
     }
 }
+
+#[test]
+fn point_reads_use_exact_constants_and_open_dictionary_bytes_only_for_live_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 items\n5\nid long\nprice long\nnote text\nlabel text\n").unwrap();
+    let data = root.join("0");
+    fs::create_dir(&data).unwrap();
+    vector(&data, "0", Column::Bytes(vec![1, 2, 3, 4, 5].into()));
+    vector(&data, "1", Column::Longs(vec![i64::MIN; 5].into()));
+    vector(&data, "2", Column::Bytes(vec![0; 5].into()));
+    vector(&data, "2.off", Column::Ints(vec![0, 0].into()));
+    vector(&data, "2.str", Column::Bytes(vec![].into()));
+    vector(&data, "3", Column::Bytes(vec![0, 0, 1, 2, 0].into()));
+    vector(&data, "3.off", Column::Ints(vec![0, 0, 9, 18].into()));
+    vector(&data, "3.str", Column::Bytes(b"abcdefgh1abcdefgh2".to_vec().into()));
+    write_stats(root, &[(1, 5, 15), (i64::MIN, i64::MIN, 5 * i128::from(i64::MIN))]);
+    Archive::build_index(root).unwrap();
+    fs::remove_file(data.join("1")).unwrap();
+    fs::remove_file(data.join("2")).unwrap();
+    fs::remove_file(data.join("2.off")).unwrap();
+    fs::remove_file(data.join("2.str")).unwrap();
+    let q = "SELECT id, price, note, label FROM items ORDER BY id LIMIT 2";
+    let empty = vec![vec![N(1), N(i64::MIN), text(""), text("")], vec![N(2), N(i64::MIN), text(""), text("")]];
+    let mut db = Archive::open(root, 0).unwrap();
+    assert_eq!(db.query(q).unwrap().rows, empty);
+    let mixed = db.query(&format!("{q} OFFSET 1")).unwrap();
+    assert_eq!(mixed.rows[0][3], text(""));
+    assert_eq!(mixed.rows[1][3], text("abcdefgh1"));
+    let both = db.query(&format!("{q} OFFSET 2")).unwrap();
+    assert_eq!(both.rows[0][3], text("abcdefgh1"));
+    assert_eq!(both.rows[1][3], text("abcdefgh2"));
+    fs::remove_file(data.join("3.str")).unwrap();
+    let mut reopened = Archive::open(root, 0).unwrap();
+    assert_eq!(reopened.query(q).unwrap().rows, empty);
+    assert!(reopened.query(&format!("{q} OFFSET 2")).is_err());
+}
