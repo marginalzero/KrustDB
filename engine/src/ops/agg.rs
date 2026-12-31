@@ -590,9 +590,14 @@ fn column_aggregate(op: Builtin, s: &Simple) -> Result<Value, QError> {
             Ok(Value::Float(if n == 0 { f64::NAN } else { num::canonical(total / n as f64) }))
         }
         Builtin::Med => {
-            if let Column::Floats(xs) = c {
-                return Ok(Value::Float(super::reduce::median_f64_slice(xs, crate::pool::query_threads(0))));
-            }
+            let threads = crate::pool::query_threads(0);
+            let median = match c {
+                Column::Floats(xs) => Some(super::reduce::median_f64_slice(xs, threads)),
+                Column::Longs(xs) => super::reduce::compact_median(xs, i64::MIN, i64::MAX, threads),
+                Column::Ints(xs) => super::reduce::compact_median(xs, i32::MIN, i32::MAX, threads),
+                _ => None,
+            };
+            if let Some(value) = median { return Ok(Value::Float(value)); }
             let mut v = num::floats(c).ok_or_else(type_err)?;
             if v.is_empty() {
                 return Ok(Value::Float(f64::NAN));

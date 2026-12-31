@@ -897,15 +897,9 @@ pub(in crate::eval) fn eval_fused_partials(
             (Pred::Long(p_col, op, bound, _), AggSpec::SumLong(v_col)) => {
                 let parts = if let CmpOp::Eq = op
                     && len == p_col.len() && len == v_col.len()
-                    && let Some(keys) = p_col.byte_scan(threads)
-                    && let Some(values) = v_col.byte_scan(threads)
+                    && let Some(parts) = super::compact::packed_equal(p_col, v_col, *bound, threads)
                 {
-                    let Some(target) = keys.code(*bound) else {
-                        return (vec![Partial::SumLong(0)], false);
-                    };
-                    pool::map_chunks(len, 128, 65_536, threads, |r| {
-                        super::compact::packed_equal_sum(&keys.data[r.clone()], &values.data[r], target, values.biased)
-                    })
+                    parts
                 } else {
                     pool::map_chunks(len, 8, 65_536, threads, |r| {
                         let s = range.start + r.start;
