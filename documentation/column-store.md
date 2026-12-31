@@ -38,7 +38,7 @@ The builder writes a temporary directory and renames it to `scan/` only after it
 
 The importer compresses vectors with Zstandard by default. Add `--compression lz4` to trade more disk space for faster decoding. Both codecs support indexed and unindexed archives. The reader detects the codec from each file. Changing compression requires a new import.
 
-For a new archive, `--index-with` builds the index before publication. The importer uses smaller compression blocks for point reads and sorts large local dictionaries to group common prefixes. It remaps their IDs to preserve input row order.
+For a new archive, `--index-with` builds the index before publication. The importer uses smaller compression blocks for point reads and sorts each local dictionary to group common prefixes. It remaps the IDs to preserve input row order.
 
 ```sh
 "$py" tools/pack.py --index-with "$db" --table orders --out "$work/indexed" "$work/orders.parquet"

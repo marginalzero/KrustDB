@@ -74,9 +74,10 @@ def save_part(root, index, column, text, indexed=False, compression="zstd"):
     if pa.types.is_binary(dictionary.type):
         dictionary = pc.cast(dictionary, pa.string())
     ids = encoded.indices
-    if indexed and dictionary.nbytes >= 1 << 20:
+    if indexed and len(dictionary) > 1:
         # Co-locate common prefixes within compression and filter blocks.
-        # Only the local dictionary changes order. Input rows stay in place.
+        # A small unsorted partition would prevent ordered scans of the
+        # whole column. Remap only the local IDs, keeping rows in place.
         order = pc.sort_indices(dictionary)
         remap = np.empty(len(dictionary), dtype=np.int32)
         remap[order.to_numpy()] = np.arange(len(dictionary), dtype=np.int32)
