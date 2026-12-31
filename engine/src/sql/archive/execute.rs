@@ -850,20 +850,21 @@ fn repeated_input(plan: &Plan) -> Option<usize> {
 fn frequencies(page: &Page, job: &Work) -> Vec<(u32, Row)> {
     let mut bins = vec![(0u32, Row::default()); page.text.as_ref().unwrap().len()];
     let part = job.part;
+    // Visit the input backwards. Each update replaces the representative,
+    // so the last write is the first input row for this spelling. This
+    // avoids an unpredictable first-occurrence branch on large dictionaries.
     macro_rules! scan {
         ($items:expr) => {{
             let xs = &$items[..];
             if let Some(rows) = &job.rows {
-                for &off in &rows[job.range.clone()] {
+                for &off in rows[job.range.clone()].iter().rev() {
                     let bin = &mut bins[xs[off as usize] as usize];
-                    if bin.0 == 0 { bin.1 = Row::new(part, off); }
-                    bin.0 += 1;
+                    *bin = (bin.0 + 1, Row::new(part, off));
                 }
             } else {
-                for (i, &code) in xs[job.range.clone()].iter().enumerate() {
+                for (i, &code) in xs[job.range.clone()].iter().enumerate().rev() {
                     let bin = &mut bins[code as usize];
-                    if bin.0 == 0 { bin.1 = Row::new(part, (job.range.start + i) as u32); }
-                    bin.0 += 1;
+                    *bin = (bin.0 + 1, Row::new(part, (job.range.start + i) as u32));
                 }
             }
         }};
@@ -1519,6 +1520,32 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
 #[cfg(test)]
 mod tests {
     use super::{Arc, Batch, Groups, Numbers, Page, Partitioned, Row, Scalar, Tagged, Work, job_step};
+
+    #[test]
+    fn dictionary_frequencies_preserve_first_rows_in_selected_ranges() {
+        let ids = [2u8, 0, 1, 2, 1, 1, 0, 0, 2, 1];
+        for values in [
+            Numbers::Byte(ids.to_vec().into()),
+            Numbers::Short(ids.map(i16::from).to_vec().into()),
+            Numbers::Int(ids.map(i32::from).to_vec().into()),
+            Numbers::Long(ids.map(i64::from).to_vec().into()),
+        ] {
+            let dict = crate::sql::archive::Dictionary { offsets: vec![0, 1, 2, 3, 4].into(), bytes: None };
+            let page = Page { values, text: Some(dict), bounds: None, blocks: vec![], window: None };
+            for rows in [None, Some(Arc::new(vec![0, 1, 3, 4, 6, 7, 9]))] {
+                for range in [0..0, 1..5, 3..7] {
+                    let job = Work { part: 12, rows: rows.clone(), range };
+                    let counts = super::frequencies(&page, &job);
+                    for (id, &(count, first)) in counts.iter().enumerate() {
+                        let mut matches = job.iter().filter(|r| ids[r.offset()] as usize == id);
+                        let row = matches.next();
+                        assert_eq!(count as usize, usize::from(row.is_some()) + matches.count());
+                        assert_eq!(first, row.unwrap_or_default());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn candidate_masks_keep_offsets_for_subranges_and_filtered_rows() {
