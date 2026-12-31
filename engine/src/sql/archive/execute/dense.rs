@@ -465,13 +465,23 @@ fn lengths<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Codes, co
         for job in jobs[t..].iter().step_by(threads) {
             let groups = &ids.ids[job.part];
             let page = batches[job.part].page(column);
-            let off = &page.text.as_ref().unwrap().offsets;
-            for row in job.iter() {
-                let i = row.offset();
-                let code = page.values.get(i) as usize;
-                let (bin, sum) = &mut bins[groups[i] as usize];
-                bin.add(row);
-                *sum += i64::from(off[code + 1] - off[code]);
+            let off = &page.text.as_ref().unwrap().offsets[..];
+            macro_rules! scan {
+                ($v:expr) => {{
+                    let ids = &$v[..];
+                    job.visit_codes(groups, |row, group| {
+                        let code = ids[row.offset()] as usize;
+                        let (bin, sum) = &mut bins[group as usize];
+                        bin.add(row);
+                        *sum += i64::from(off[code + 1] - off[code]);
+                    });
+                }};
+            }
+            match &page.values {
+                Numbers::Byte(v) => scan!(v),
+                Numbers::Short(v) => scan!(v),
+                Numbers::Int(v) => scan!(v),
+                Numbers::Long(v) => scan!(v),
             }
         }
         bins

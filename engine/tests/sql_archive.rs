@@ -370,6 +370,41 @@ fn conditional_keys_synthesize_empty_and_decode_long_pages_after_offset() {
 }
 
 #[test]
+fn narrow_integer_codes_skip_gaps_and_unify_separate_local_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 events\n32768 32768\nk long\nv long\nlabel text\n").unwrap();
+    for part in 0..2 {
+        let p = root.join(part.to_string());
+        fs::create_dir(&p).unwrap();
+        let k: Vec<_> = [i64::MIN + 77, i64::MIN, i64::MIN + 77, i64::MIN + 7].into_iter().cycle().take(32_768).collect();
+        let base = if part == 0 { -11 } else { 113 };
+        let v: Vec<_> = [base, base + 124, base + 9000, base].into_iter().cycle().take(32_768).collect();
+        vector(&p, "0", Column::Longs(k.into()));
+        vector(&p, "1", Column::Ints(v.into()));
+        vector(&p, "2", Column::Bytes([1, 0, 2, 1].into_iter().cycle().take(32_768).collect()));
+        vector(&p, "2.off", Column::Ints(vec![0, 0, 2, 8].into()));
+        vector(&p, "2.str", Column::Bytes(b"ababcdef".to_vec().into()));
+    }
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        for budget in [0, 1 << 20] {
+            let mut db = Archive::open(root, budget).unwrap();
+            for _ in 0..2 {
+                let counts = db.query("SELECT COUNT(DISTINCT k), COUNT(DISTINCT v) FROM events").unwrap();
+                assert_eq!(counts.rows, vec![vec![N(3), N(5)]]);
+                let lengths = db.query("SELECT k, COUNT(*), AVG(OCTET_LENGTH(label)) FROM events WHERE label <> '' GROUP BY k ORDER BY 2 DESC").unwrap();
+                assert_eq!(lengths.rows, vec![
+                    vec![N(i64::MIN + 77), N(32_768), Double(4.0)],
+                    vec![N(i64::MIN + 7), N(16_384), Double(2.0)],
+                ]);
+                assert!(db.cached_bytes() <= budget);
+            }
+        }
+    }
+}
+
+#[test]
 fn ordered_dictionary_ids_are_local_and_ties_preserve_input_order() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

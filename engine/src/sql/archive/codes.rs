@@ -70,6 +70,17 @@ fn unify<K: Eq + Hash>(sizes: &[usize], key: impl Fn(usize, usize) -> K + Sync) 
     (maps, total)
 }
 
+// Dispatch once per physical page and keep widening outside the
+// dictionary implementation. All archive integer widths fit in i64.
+fn map_codes(values: &Numbers, mut id: impl FnMut(i64) -> u32) -> Vec<u32> {
+    match values {
+        Numbers::Byte(xs) => xs.iter().map(|&x| id(i64::from(x))).collect(),
+        Numbers::Short(xs) => xs.iter().map(|&x| id(i64::from(x))).collect(),
+        Numbers::Int(xs) => xs.iter().map(|&x| id(i64::from(x))).collect(),
+        Numbers::Long(xs) => xs.iter().copied().map(id).collect(),
+    }
+}
+
 impl Codes {
     pub(super) fn size(&self) -> usize {
         self.ids.iter().map(|x| 4 * x.capacity()).sum()
@@ -90,6 +101,19 @@ impl Codes {
     }
 
     pub(super) fn integers(batches: &[Batch], col: usize) -> Option<Self> {
+        // A narrow range already supplies collision-free IDs. Gaps are
+        // harmless: consumers count only occupied entries. Bound the
+        // domain so sparse raw values still use the compact hash mapping.
+        let n = batches.iter().map(|b| b.len).sum::<usize>();
+        if n >= 65_536 && let Some((lo, hi)) = batches.iter().filter_map(|b| b.page(col).bounds)
+            .reduce(|(a, b), (x, y)| (a.min(x), b.max(y)))
+            && hi.abs_diff(lo) < 8192
+        {
+            let ids = pool::collect_parallel(batches.len(), |p| {
+                map_codes(&batches[p].page(col).values, |v| (v - lo) as u32)
+            });
+            return Some(Self { ids, len: (hi - lo) as usize + 1, empty: None });
+        }
         // Keep nearly unique wide keys in their native representation.
         // This is only a cost estimate. Every encoded key is compared in full.
         let first = &batches[0];
@@ -102,25 +126,30 @@ impl Codes {
         let local = pool::collect_parallel(batches.len(), |i| {
             let batch = &batches[i];
             let mut keys = Vec::new();
-            let mut table = FlatGroupTable::with_capacity((batch.len / 8).max(64));
             let page = batch.page(col);
-            let mut ids = Vec::with_capacity(batch.len);
-            macro_rules! encode {
-                ($xs:expr) => {
-                    for &v in $xs.iter() {
-                        let key = v as u64;
-                        let (id, fresh) = table.insert_or_get(key);
-                        if fresh { keys.push(key); }
-                        ids.push(id as u32);
+            if let Some((lo, hi)) = page.bounds
+                && hi.abs_diff(lo) < (batch.len / 2).min(262_144) as u64
+            {
+                // Even when the global range is sparse, this partition
+                // can use a bounded local integer-to-code table.
+                let mut map = vec![u32::MAX; (hi - lo) as usize + 1];
+                let ids = map_codes(&page.values, |x| {
+                    let id = &mut map[(x - lo) as usize];
+                    if *id == u32::MAX {
+                        *id = keys.len() as u32;
+                        keys.push(x as u64);
                     }
-                };
+                    *id
+                });
+                return (keys, ids);
             }
-            match &page.values {
-                Numbers::Byte(xs) => encode!(xs),
-                Numbers::Short(xs) => encode!(xs),
-                Numbers::Int(xs) => encode!(xs),
-                Numbers::Long(xs) => encode!(xs),
-            }
+            let mut table = FlatGroupTable::with_capacity((batch.len / 8).max(64));
+            let ids = map_codes(&page.values, |x| {
+                let key = x as u64;
+                let (id, fresh) = table.insert_or_get(key);
+                if fresh { keys.push(key); }
+                id as u32
+            });
             (keys, ids)
         });
         if local.len() == 1 {
