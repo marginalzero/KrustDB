@@ -160,6 +160,40 @@ fn projection_filtering_early_dates_and_empty_windows() {
 }
 
 #[test]
+fn paired_totals_merge_uneven_runs_and_widen_before_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 samples\n34011 34011\nbucket long\na long\nb long\n").unwrap();
+    let mut totals = [(0i64, 0i128, 0i128); 3];
+    for part in 0..2 {
+        let path = root.join(part.to_string());
+        fs::create_dir(&path).unwrap();
+        let (mut groups, mut a, mut b) = (Vec::new(), Vec::new(), Vec::new());
+        for i in part * 34011..(part + 1) * 34011 {
+            let key = (i / 37) % 3;
+            let x = if i % 5 == 0 { i32::MIN } else { i32::MAX - i as i32 };
+            let y = if i % 7 == 0 { i16::MAX } else { i16::MIN };
+            let (n, left, right) = &mut totals[key];
+            *n += 1;
+            *left += i128::from(x) + 7;
+            *right += i128::from(y) - 8;
+            groups.push(key as u8);
+            a.push(x);
+            b.push(y);
+        }
+        vector(&path, "0", Column::Bytes(groups.into()));
+        vector(&path, "1", Column::Ints(a.into()));
+        vector(&path, "2", Column::Shorts(b.into()));
+    }
+    let expected: Vec<_> = totals.iter().enumerate().map(|(i, &(n, a, b))| {
+        vec![N(i as i64), N(n), decimal(a), Double(b as f64 / n as f64)]
+    }).collect();
+    let mut db = Archive::open(root, 4 << 20).unwrap();
+    let r = db.query("SELECT bucket, COUNT(*), SUM(a+7), AVG(b-8) FROM samples GROUP BY bucket ORDER BY bucket").unwrap();
+    assert_eq!(r.rows, expected);
+}
+
+#[test]
 fn distinct_runs_keep_group_weights_across_worker_slices() {
     use std::collections::{BTreeMap, BTreeSet};
     let dir = tempfile::tempdir().unwrap();

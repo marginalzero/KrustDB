@@ -768,21 +768,37 @@ fn paired_totals<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Cod
         return None;
     }
     let threads = pool::query_threads(0).min(jobs.len());
+    // Adjacent equal groups serialize additions through a single bin.
+    // For clustered inputs, stripe each bin across four independent
+    // accumulators. The sample controls storage only, never row selection.
+    let striped = ids.len <= 8192
+        && crate::memory::fits_scratch(ids.len * threads * 4 * size_of::<(Bin, i64, i64)>())
+        && jobs.iter().all(|j| j.rows.is_none() && j.range.len() >= 1024)
+        && jobs.iter().map(|j| {
+            let sample = &ids.ids[j.part][j.range.start..=j.range.start + 128];
+            sample.windows(2).filter(|pair| pair[0] == pair[1]).count()
+        }).sum::<usize>() > 64 * jobs.len();
+    let lanes = if striped { 4 } else { 1 };
     let partial = pool::collect_parallel(threads, |t| {
-        let mut bins = vec![(Bin::default(), 0i64, 0i64); ids.len];
+        let mut bins = vec![(Bin::default(), 0i64, 0i64); ids.len * lanes];
         for j in jobs[t..].iter().step_by(threads) {
             // The guard above excludes 64-bit inputs. Dispatch both
             // physical widths once per job so all inputs are slices.
             fn add<A: Copy + Into<i64>, B: Copy + Into<i64>>(
-                j: &Work, codes: &[u32], bins: &mut [(Bin, i64, i64)], a: &[A], b: &[B],
+                j: &Work, codes: &[u32], bins: &mut [(Bin, i64, i64)], a: &[A], b: &[B], striped: bool,
             ) {
-                j.visit_codes(codes, |row, group| {
+                let mut update = |row: Row, slot: usize| {
                     let i = row.offset();
-                    let (bin, left, right) = &mut bins[group as usize];
+                    let (bin, left, right) = &mut bins[slot];
                     bin.add(row);
                     *left += a[i].into();
                     *right += b[i].into();
-                });
+                };
+                if striped {
+                    j.visit_codes(codes, |row, group| update(row, group as usize * 4 + (row.offset() & 3)));
+                } else {
+                    j.visit_codes(codes, |row, group| update(row, group as usize));
+                }
             }
             let codes = &ids.ids[j.part];
             let x = &batches[j.part].page(a).values;
@@ -790,9 +806,9 @@ fn paired_totals<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Cod
             macro_rules! second {
                 ($a:expr) => {
                     match y {
-                        Numbers::Byte(v) => add(j, codes, &mut bins, &$a[..], &v[..]),
-                        Numbers::Short(v) => add(j, codes, &mut bins, &$a[..], &v[..]),
-                        Numbers::Int(v) => add(j, codes, &mut bins, &$a[..], &v[..]),
+                        Numbers::Byte(v) => add(j, codes, &mut bins, &$a[..], &v[..], striped),
+                        Numbers::Short(v) => add(j, codes, &mut bins, &$a[..], &v[..], striped),
+                        Numbers::Int(v) => add(j, codes, &mut bins, &$a[..], &v[..], striped),
                         Numbers::Long(_) => unreachable!(),
                     }
                 };
@@ -811,6 +827,7 @@ fn paired_totals<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Cod
     let mut right = vec![0i128; ids.len];
     for part in partial {
         for (i, (bin, x, y)) in part.into_iter().enumerate() {
+            let i = i / lanes;
             bins[i].merge(bin);
             left[i] += i128::from(x) + i128::from(bin.count) * i128::from(da);
             right[i] += i128::from(y) + i128::from(bin.count) * i128::from(db);
