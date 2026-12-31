@@ -103,18 +103,24 @@ fn sorted_text(
         // Excluded empty values rank outside it. A later equal ID
         // loses the row-order tie, so the same test covers both cases.
         let mut cutoff = dict.len() as u32 - first;
-        let mut push = |i: usize, id: u32| {
-            let rank = if desc { last - id } else { id.wrapping_sub(first) };
-            if rank >= cutoff { return; }
-            best.push((rank, Row::new(p, i as u32)));
-            if best.len() == 2 * cap {
-                cutoff = best.select_nth_unstable(cap - 1).1.0;
-                best.truncate(cap);
-            }
-        };
+        let rank = |id: u32| if desc { last - id } else { id.wrapping_sub(first) };
         macro_rules! scan {
             ($v:expr) => {
-                for (i, &id) in $v.iter().enumerate() { push(i, id as u32); }
+                for (block, ids) in $v.chunks(64).enumerate() {
+                    if cutoff == 0 { break; }
+                    // Whole blocks often lie beyond the current page.
+                    // Reduce the ranks first to skip their row-wise checks.
+                    if ids.iter().fold(u32::MAX, |lo, &id| lo.min(rank(id as u32))) >= cutoff { continue; }
+                    for (j, &id) in ids.iter().enumerate() {
+                        let key = rank(id as u32);
+                        if key >= cutoff { continue; }
+                        best.push((key, Row::new(p, (block * 64 + j) as u32)));
+                        if best.len() == 2 * cap {
+                            cutoff = best.select_nth_unstable(cap - 1).1.0;
+                            best.truncate(cap);
+                        }
+                    }
+                }
             };
         }
         match &page.values {
