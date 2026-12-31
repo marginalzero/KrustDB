@@ -533,6 +533,30 @@ fn prepare(
                 Some(keep) => keep,
                 None => { scan.push(p); true }
             });
+            if !scan.is_empty() && let Test::Compare(op, bound) = test
+                && store.index.as_ref().is_some_and(|i| i.columns[col] & super::index::CLUSTERED != 0)
+            {
+                let runs = store.read_runs(col)?;
+                for &p in &scan {
+                    let mut out = Vec::new();
+                    let mut previous = selected[p].as_deref();
+                    let mut start = 0;
+                    for run in runs.part(p) {
+                        let keep = compare(*op, i64::from(run.value), *bound);
+                        if let Some(rows) = previous {
+                            let n = rows.partition_point(|&row| row < run.end);
+                            if keep { out.extend_from_slice(&rows[..n]); }
+                            previous = Some(&rows[n..]);
+                        } else if keep {
+                            out.extend(start..run.end);
+                        }
+                        start = run.end;
+                    }
+                    selected[p] = Some(out);
+                }
+                live.retain(|&p| selected[p].as_ref().is_none_or(|r| !r.is_empty()));
+                continue;
+            }
             store.fetch_inputs(batches, &[col], &scan, false, clustered.then_some(&selected))?;
         } else {
             store.fetch_view(batches, &[col], &live, sizes[col])?;
@@ -1481,8 +1505,22 @@ fn count_only(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
             None => true,
         });
     }
-    store.fetch(batches, &[*c], &scan)?;
-    let matched: usize = if let [p] = scan.as_slice() {
+    let use_runs = scan.len() * 2 >= batches.len()
+        && store.index.as_ref().is_some_and(|i| i.columns[*c] & super::index::RUNS != 0);
+    if !use_runs { store.fetch(batches, &[*c], &scan)?; }
+    let matched: usize = if use_runs {
+        let runs = store.read_runs(*c)?;
+        let chunks = runs.chunks(&scan);
+        pool::collect_parallel(chunks.len(), |i| {
+            let (_, mut start, data) = chunks[i];
+            let mut n = 0;
+            for r in data {
+                if compare(*op, i64::from(r.value), *v) { n += r.end - start; }
+                start = r.end;
+            }
+            n as usize
+        }).into_iter().sum()
+    } else if let [p] = scan.as_slice() {
         let b = &batches[*p];
         pool::map_chunks(b.len, BLOCK_ROWS, 65_536, pool::query_threads(0), |range| {
             count_comparison(b.page(*c), range, *op, *v)

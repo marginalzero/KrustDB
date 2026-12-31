@@ -5,6 +5,7 @@ mod execute;
 mod grams;
 mod index;
 mod plan;
+mod runs;
 mod simd;
 mod stats;
 
@@ -28,6 +29,7 @@ pub struct Archive {
     block_budget: usize,
     pages: HashMap<(usize, usize), (Arc<Page>, u64)>,
     codes: HashMap<usize, (Arc<codes::Codes>, u64)>,
+    runs: HashMap<usize, (Arc<runs::Runs>, u64)>,
     ranges: HashMap<usize, CachedRanges>,
     tick: u64,
     capacity: usize,
@@ -291,7 +293,7 @@ impl Archive {
         Ok(Self {
             validated_text: vec![false; columns.len()],
             root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
-            ranges: HashMap::new(), statistics,
+            ranges: HashMap::new(), runs: HashMap::new(), statistics,
             blocks: BlockCache::new(block_budget), block_budget,
             capacity: cache_bytes - block_budget, cache_limit: cache_bytes, constrained, memory_target, used: 0, tick: 0,
         })
@@ -358,6 +360,7 @@ impl Archive {
     pub fn clear(&mut self) {
         self.pages.clear();
         self.codes.clear();
+        self.runs.clear();
         self.ranges.clear();
         self.validated_text.fill(false);
         self.blocks = BlockCache::new(self.block_budget);
@@ -380,7 +383,12 @@ impl Archive {
             let page = self.pages.iter().map(|(&k, (_, t))| (*t, k)).min();
             let codes = self.codes.iter().map(|(&k, (_, t))| (*t, k)).min();
             let ranges = self.ranges.iter().map(|(&k, v)| (v.age, k)).min();
-            if let Some((t, old)) = ranges && page.is_none_or(|(age, _)| t < age) && codes.is_none_or(|(age, _)| t < age) {
+            let runs = self.runs.iter().map(|(&k, (_, t))| (*t, k)).min();
+            if let Some((t, old)) = runs && ranges.is_none_or(|(age, _)| t <= age)
+                && page.is_none_or(|(age, _)| t <= age) && codes.is_none_or(|(age, _)| t <= age)
+            {
+                self.used -= self.runs.remove(&old).unwrap().0.size();
+            } else if let Some((t, old)) = ranges && page.is_none_or(|(age, _)| t < age) && codes.is_none_or(|(age, _)| t < age) {
                 self.used -= size_of_val(&*self.ranges.remove(&old).unwrap().bounds);
             } else if let Some((t, old)) = page && codes.is_none_or(|(age, _)| t <= age) {
                 self.used -= self.pages.remove(&old).unwrap().0.size();

@@ -1555,3 +1555,61 @@ fn column_statistics_check_layout_checksum_bounds_and_total() {
     fs::write(root.join("columns"), manifest).unwrap();
     assert!(Archive::open(root, 0).is_err());
 }
+
+#[test]
+fn sparse_integer_runs_preserve_row_order_ranges_and_filter_intersections() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 600_019usize;
+    fs::write(root.join("columns"), format!(
+        "KrustColumns1 events\n{n} {n} 17\nflag long\nregion long\namount long\nseq long\n"
+    )).unwrap();
+    for (p, len) in [n, n, 17].into_iter().enumerate() {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let region: Vec<_> = (0..len).map(|i| match i / 10_003 % 5 {
+            0 => i32::MIN,
+            1 => -3,
+            2 => 62,
+            3 => i32::MAX,
+            _ => p as i32,
+        }).collect();
+        let flags = (0..len).map(|i| [2u8, 1, 7, 0, 255][(i / 64 + p) % 5]).collect();
+        let amounts = (0..len).map(|i| ((i / 34_567) as i16) - 9).collect();
+        vector(&path, "0", Column::Bytes(flags));
+        vector(&path, "1", Column::Ints(region.into()));
+        vector(&path, "2", Column::Shorts(amounts));
+        vector(&path, "3", Column::Ints((0..len as i32).collect()));
+    }
+    let queries = [
+        "SELECT COUNT(*) FROM events WHERE flag <> 0",
+        "SELECT flag,COUNT(*) AS n FROM events WHERE flag > 0 GROUP BY flag ORDER BY n DESC",
+        "SELECT flag,COUNT(*) AS n FROM events WHERE flag <= 7 GROUP BY flag HAVING COUNT(*) > 1000 ORDER BY n LIMIT 3 OFFSET 1",
+        "SELECT COUNT(*) FROM events WHERE region = 62",
+        "SELECT COUNT(*),SUM(seq) FROM events WHERE region >= -3 AND region <= 62 AND amount <> 2",
+        "SELECT region,COUNT(*),AVG(amount) FROM events WHERE region = 62 AND seq > 1 GROUP BY region ORDER BY 1",
+        "SELECT flag,SUM(amount) FROM events WHERE amount <> 4 AND region = -3 GROUP BY flag ORDER BY 1",
+        "SELECT SUM(seq) FROM events WHERE seq >= 599970 AND region < 0",
+        "SELECT region,amount,flag,seq FROM events WHERE region = 62 AND amount < 3 ORDER BY seq LIMIT 20",
+        "SELECT seq FROM events WHERE region = -3 AND region = 62 LIMIT 3",
+    ];
+    let mut normal = Archive::open(root, 0).unwrap();
+    let reference: Vec<_> = queries.iter().map(|q| normal.query(q).unwrap()).collect();
+    Archive::build_index(root).unwrap();
+    for c in 0..3 { assert!(root.join(format!("scan/{c}.runs")).is_file()); }
+    assert!(!root.join("scan/3.runs").exists());
+    for budget in [0, 4096, 8 << 20] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for i in (0..queries.len()).chain((0..queries.len()).rev()) {
+            assert_eq!(db.query(queries[i]).unwrap(), reference[i], "{}", queries[i]);
+            assert!(db.cached_bytes() <= budget);
+        }
+        db.clear();
+        assert_eq!(db.cached_bytes(), 0);
+    }
+    let index = root.join("scan/0.runs");
+    let mut broken = fs::read(&index).unwrap();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(index, broken).unwrap();
+    assert!(Archive::open(root, 0).unwrap().query(queries[0]).is_err());
+}

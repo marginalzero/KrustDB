@@ -56,6 +56,7 @@ impl Bin {
 enum Reduction<'a> {
     Count,
     Key,
+    ByteKey,
     Sum(Vec<i128>),
     Distinct(&'a Codes, FlatGroupTable<u64>, Vec<u32>),
 }
@@ -78,6 +79,37 @@ pub(super) fn filtered_counts<'a>(
         if live.iter().any(|&p| bounds[p].0 < 0 || bounds[p].1 > 255) { return Ok(None); }
     }
     if live.is_empty() { return Ok(Some(Vec::new())); }
+    if live.len() * 2 >= batches.len()
+        && store.index.as_ref().is_some_and(|i| i.columns[*col] & super::super::index::RUNS != 0)
+        && plan.fields.iter().all(|f| matches!(f, Field::Count) || matches!(f, Field::Key(Scalar::Number(c, 0)) if c == col))
+    {
+        let runs = store.read_runs(*col)?;
+        let chunks = runs.chunks(&live);
+        let counts = pool::collect_parallel(chunks.len(), |i| {
+            let (part, mut start, data) = chunks[i];
+            let mut bins = vec![Bin::default(); 256];
+            // Values were checked against this partition's byte bounds.
+            for run in data {
+                let bin = &mut bins[run.value as usize];
+                if bin.count == 0 { bin.first = Row::new(part, start); }
+                bin.count += run.end - start;
+                start = run.end;
+            }
+            bins
+        });
+        let mut bins = vec![Bin::default(); 256];
+        for partial in counts {
+            for (b, p) in bins.iter_mut().zip(partial) { b.merge(p); }
+        }
+        // Every row in a bin shares the predicate's only input.
+        for (value, bin) in bins.iter_mut().enumerate() {
+            if !compare(*op, value as i64, *bound) { bin.count = 0; }
+        }
+        let state: Vec<_> = plan.fields.iter().map(|f| {
+            if matches!(f, Field::Count) { Reduction::Count } else { Reduction::ByteKey }
+        }).collect();
+        return Ok(Some(finish(plan, batches, &bins, &state)));
+    }
     store.fetch(batches, &[*col], &live)?;
     let workers = pool::query_threads(0);
     let mut jobs = Vec::new();
@@ -156,6 +188,7 @@ fn finish<'a>(plan: &Plan, batches: &'a [Batch], bins: &[Bin], state: &[Reductio
         let f = &plan.fields[i];
         let cell = match &state[i] {
             Reduction::Count => Cell::Number(i128::from(b.count)),
+            Reduction::ByteKey => Cell::Number(id as i128),
             Reduction::Key => f.input().unwrap().at(batches, b.first),
             Reduction::Sum(sums) if matches!(f, Field::Avg(_)) => {
                 return Metric::Mean(sums[id] as f64 / f64::from(b.count));

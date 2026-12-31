@@ -12,6 +12,8 @@ pub(super) const IDS: u8 = 1;
 pub(super) const GRAMS: u8 = 2;
 pub(super) const BLOCKS: u8 = 4;
 pub(super) const SORTED_TEXT: u8 = 8;
+pub(super) const RUNS: u8 = 16;
+pub(super) const CLUSTERED: u8 = 32;
 
 pub(super) struct Index {
     pub(super) columns: Vec<u8>,
@@ -104,6 +106,7 @@ impl Archive {
             }
             if sorted { *entry |= SORTED_TEXT; }
             if !text {
+                *entry |= super::runs::build(stage, c, &batches).map_err(|e| e.to_string())?;
                 // Avoid a second copy of narrow measures and nearly unique
                 // keys. This sample only controls the choice of indexes.
                 let mut samples = vec![0, parts.len() / 2, parts.len() - 1];
