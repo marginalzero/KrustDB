@@ -174,7 +174,21 @@ impl Archive {
     pub(super) fn indexed_keys(
         &mut self, plan: &mut Plan, batches: &mut [Batch], selected: &mut [Option<Vec<u32>>],
     ) -> Result<()> {
-        if !plan.aggregate || (self.index.is_none() && self.codes.is_empty() && !self.constrained) { return Ok(()); }
+        if !plan.aggregate { return Ok(()); }
+        let prefix = plan.prefix_key().filter(|_| self.rows.len() > 1);
+        // A complete vector of leading equality codes can rule out
+        // partitions of later keys even when those keys have no index.
+        // Build only the leading column, and only if it fits the cache.
+        let narrow = self.prefix_budget(plan, self.capacity + self.block_budget).is_some();
+        if narrow && let Some(Scalar::Number(c, _)) = prefix
+            && !self.codes.contains_key(c)
+            && let Some(ids) = self.stream_integers(*c)?
+        {
+            let ids = Arc::new(ids);
+            self.cache_codes(*c, &ids);
+            for b in &mut *batches { b.codes[*c] = Some(ids.clone()); }
+        }
+        if self.index.is_none() && self.codes.is_empty() && !self.constrained { return Ok(()); }
         // Use precisely the same pruning proof as the predicate pass. Do
         // not open a large equality stream for a pruned date or tenant.
         let mut needed = vec![true; self.rows.len()];
@@ -235,16 +249,12 @@ impl Archive {
             };
         }
         let cap = plan.skip.saturating_add(plan.take);
-        let leading = if self.rows.len() > 1 && (1..=128).contains(&cap)
-            && plan.filters.is_empty() && plan.order.is_empty() && plan.having.is_none()
-            && plan.keys.len() > 1 && plan.fields.iter().all(|f| matches!(f, Field::Key(_) | Field::Count))
-            && plan.keys.iter().all(|k| matches!(k, Scalar::Number(c, _) | Scalar::Text(c) if use_ids[*c]))
-        {
-            match plan.keys[0] {
-                Scalar::Number(c, _) | Scalar::Text(c) => Some(c),
-                _ => None,
-            }
-        } else { None };
+        let leading = match prefix.filter(|_| narrow || plan.keys.iter().all(|k| {
+            matches!(k, Scalar::Number(c, _) | Scalar::Text(c) if use_ids[*c])
+        })) {
+            Some(Scalar::Number(c, _) | Scalar::Text(c)) if use_ids[*c] => Some(*c),
+            _ => None,
+        };
         let others = (0..use_ids.len()).filter(|&c| use_ids[c] && Some(c) != leading);
         for c in leading.into_iter().chain(others) {
             self.tick = self.tick.wrapping_add(1);

@@ -96,6 +96,21 @@ pub(super) struct Plan {
     pub(super) aggregate: bool,
 }
 
+impl Plan {
+    // In input order, seeing k different values of any one component
+    // proves that at least k tuples have already appeared.
+    pub(super) fn prefix_key(&self) -> Option<&Scalar> {
+        if self.keys.len() < 2 || !self.filters.is_empty() || !self.order.is_empty() || self.having.is_some()
+            || !(1..=128).contains(&self.skip.saturating_add(self.take))
+            || !self.fields.iter().all(|f| matches!(f, Field::Key(_) | Field::Count))
+            || !self.keys.iter().all(|k| matches!(k, Scalar::Number(..) | Scalar::Text(_)))
+        {
+            return None;
+        }
+        self.keys.first()
+    }
+}
+
 fn number(e: &Expr) -> Result<i64> {
     match e {
         Expr::IntLiteral { raw, negative, .. } => {

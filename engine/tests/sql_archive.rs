@@ -1713,3 +1713,42 @@ fn point_reads_use_exact_constants_and_open_dictionary_bytes_only_for_live_value
     assert_eq!(reopened.query(q).unwrap().rows, empty);
     assert!(reopened.query(&format!("{q} OFFSET 2")).is_err());
 }
+
+#[test]
+fn unordered_groups_can_prune_secondary_pages_from_a_single_cached_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 250_016usize;
+    fs::write(root.join("columns"), format!("KrustColumns1 logs\n{n} {n} {n} {n}\nparty long\nkind text\n")).unwrap();
+    for p in 0..4 {
+        let part = root.join(p.to_string());
+        fs::create_dir(&part).unwrap();
+        let values = (0..n).map(|i| {
+            let key = (i / 4 + (p % 2) * n) as i64;
+            key * 4_294_967_319 - 10_000
+        }).collect();
+        vector(&part, "0", Column::Longs(values));
+        let mut labels: Vec<_> = (0..n).map(|i| ((i + p) % 4) as u8).collect();
+        if p == 2 { labels[0] = 0; }
+        vector(&part, "1", Column::Bytes(labels.into()));
+        vector(&part, "1.off", Column::Ints(vec![0, 1, 2, 3, 4].into()));
+        vector(&part, "1.str", Column::Bytes(b"aabc".to_vec().into()));
+    }
+    let first = "SELECT party,kind,COUNT(*) FROM logs GROUP BY party,kind LIMIT 8";
+    let later = "SELECT kind,party,COUNT(*) FROM logs GROUP BY party,kind LIMIT 12 OFFSET 9";
+    let mut normal = Archive::open(root, 0).unwrap();
+    let initial = normal.query(first).unwrap();
+    let next = normal.query(later).unwrap();
+    assert_eq!(initial.rows[0], vec![N(-10000), text("a"), N(5)]);
+    // The skipped partitions have disjoint leading keys. Other plans
+    // must still attempt to read their second column.
+    fs::remove_file(root.join("1/1.str")).unwrap();
+    fs::remove_file(root.join("3/1.str")).unwrap();
+    let mut db = Archive::open(root, 6 << 20).unwrap();
+    assert_eq!(db.query(first).unwrap(), initial);
+    assert_eq!(db.query(later).unwrap(), next);
+    assert!(db.cached_bytes() <= 6 << 20);
+    assert!(db.query("SELECT party,kind,COUNT(*) FROM logs GROUP BY party,kind ORDER BY 3 LIMIT 8").is_err());
+    db.clear();
+    assert_eq!(db.query(later).unwrap(), next);
+}

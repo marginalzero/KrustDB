@@ -333,6 +333,20 @@ impl Archive {
         }
     }
 
+    // Use the ordinary multi-key plan when all of its equality vectors
+    // fit. Otherwise reserve room for a complete leading integer column.
+    fn prefix_budget(&self, plan: &plan::Plan, total: usize) -> Option<usize> {
+        if self.index.is_some() || self.constrained || self.rows.len() < 2
+            || !matches!(plan.prefix_key(), Some(plan::Scalar::Number(..)))
+        {
+            return None;
+        }
+        let n = self.rows.iter().sum::<usize>();
+        let keys = n.saturating_mul(size_of::<u32>());
+        (n >= 65_536 && keys <= total && keys.saturating_mul(plan.keys.len()) > total)
+            .then(|| (total - keys).min(total / 16).min(32 << 20))
+    }
+
     // Let text probes borrow space for compression blocks only while
     // that access pattern is active. Both caches share a single limit.
     fn balance_cache(&mut self, plan: &plan::Plan) {
@@ -341,7 +355,9 @@ impl Archive {
             matches!(t, plan::Test::Contains(s, false) if s.len() >= 3) && grams::eligible(self, plan, *c)
         });
         let budget = if self.index.is_none() {
-            if !plan.aggregate && plan.take <= 32 { (total / 4).min(256 << 20) } else { 0 }
+            if !plan.aggregate && plan.take <= 32 {
+                (total / 4).min(256 << 20)
+            } else { self.prefix_budget(plan, total).unwrap_or(0) }
         } else if probe {
             total - total / 3
         } else {

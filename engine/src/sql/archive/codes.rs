@@ -205,7 +205,7 @@ impl Archive {
     // Build local IDs while a single partition is in hand. Discard the
     // original integers before allocating global maps or reading the next
     // column. A sample can decline this strategy, never change equality.
-    fn stream_integers(&self, col: usize) -> Result<Option<Codes>> {
+    pub(super) fn stream_integers(&self, col: usize) -> Result<Option<Codes>> {
         let page = |p: usize| {
             let path = self.root.join(p.to_string()).join(col.to_string());
             Page::load(&path, self.rows[p], false, false)
