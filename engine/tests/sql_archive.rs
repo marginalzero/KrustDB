@@ -432,6 +432,48 @@ fn ordinary_length_scans_validate_strings_before_reusing_offsets() {
 }
 
 #[test]
+fn sparse_text_filters_validate_once_and_keep_projected_spellings_query_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sizes = ["8192"; 17].join(" ");
+    fs::write(root.join("columns"), format!("KrustColumns1 logs\n{sizes}\ngate long\nnote text\n")).unwrap();
+    let prefix = "x".repeat(196_590);
+    let bytes = format!("{prefix}aé-skipβb").into_bytes();
+    let a = prefix.len() as i32;
+    for p in 0..17 {
+        let part = root.join(p.to_string());
+        fs::create_dir(&part).unwrap();
+        let mut tags = vec![0u8; 8192];
+        tags[..6].copy_from_slice(&[1, 1, 1, 1, 2, 2]);
+        vector(&part, "0", Column::Bytes(tags.into()));
+        let mut ids = vec![0u8; 8192];
+        ids[..6].copy_from_slice(&[1, 2, 1, 4, 3, 3]);
+        vector(&part, "1", Column::Bytes(ids.into()));
+        vector(&part, "1.off", Column::Ints(vec![0, a, a + 3, a + 8, a + 11, a + 11].into()));
+        vector(&part, "1.str", Column::Bytes(bytes.clone().into()));
+    }
+    let first = "SELECT COUNT(*), MIN(note), MAX(note) FROM logs WHERE gate = 1 AND note NOT LIKE '%skip%'";
+    let second = "SELECT COUNT(*), MIN(note) FROM logs WHERE gate = 2 AND note LIKE '%β%'";
+    for budget in [0, 1, 5 << 20] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for _ in 0..2 {
+            assert_eq!(db.query(first).unwrap().rows, vec![vec![N(51), text(""), text("aé")]]);
+            assert_eq!(db.query(second).unwrap().rows, vec![vec![N(34), text("βb")]]);
+            assert!(db.cached_bytes() <= budget);
+        }
+        let all = db.query("SELECT COUNT(*) FROM logs WHERE note LIKE '%xxxx%'").unwrap();
+        assert_eq!(all.rows, vec![vec![N(17 * (8192 - 6))]]);
+    }
+    // The first read must reject malformed data even in an unselected spelling.
+    let mut bad = bytes;
+    bad[33] = 255;
+    vector(&root.join("3"), "1.str", Column::Bytes(bad.into()));
+    let mut db = Archive::open(root, 1).unwrap();
+    assert!(db.query(first).is_err());
+    assert!(db.query(second).is_err());
+}
+
+#[test]
 fn large_dictionaries_validate_multibyte_sequences_across_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

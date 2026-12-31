@@ -5,13 +5,18 @@ use super::super::Dictionary;
 use crate::fast_hash::{FastHashMap, FastHashSet};
 use std::sync::{Arc, Mutex};
 
+fn selected_ids(page: &Page, rows: &[u32]) -> Vec<usize> {
+    let mut ids: Vec<_> = rows.iter().map(|&r| page.values.get(r as usize) as usize).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 // Keep a sparse dictionary only in the current query. Reuse the row
 // codes and replace unreferenced spellings with zero-length spans.
 fn selected_text(page: &Page, rows: &[u32]) -> Dictionary {
     let dict = page.text.as_ref().unwrap();
-    let mut ids: Vec<_> = rows.iter().map(|&r| page.values.get(r as usize) as usize).collect();
-    ids.sort_unstable();
-    ids.dedup();
+    let ids = selected_ids(page, rows);
     let mut offsets = vec![0; dict.len() + 1];
     let mut bytes = Vec::new();
     let mut next = 0;
@@ -36,11 +41,16 @@ pub(super) fn stream_filter(
     const ESTIMATED_BYTES_PER_ROW: usize = 32;
     let width = pool::query_threads(0);
     if live.len() <= width || !plan.aggregate || store.index.is_some()
-        || live.iter().map(|&p| batches[p].len).sum::<usize>().saturating_mul(ESTIMATED_BYTES_PER_ROW) <= store.capacity
         || plan.filters.iter().filter(|(c, _)| *c == col).count() != 1
     {
         return Ok(false);
     }
+    // The preceding filter already paid to load its inputs. A second
+    // large dictionary used by only a few rows should not evict them.
+    let estimate = live.iter().map(|&p| batches[p].len).sum::<usize>().saturating_mul(ESTIMATED_BYTES_PER_ROW);
+    let sparse = matches!(test, Test::Contains(..)) && estimate > store.capacity / 2
+        && live.iter().all(|&p| selected[p].as_ref().is_some_and(|v| v.len() <= batches[p].len / 1024));
+    if !sparse && estimate <= store.capacity { return Ok(false); }
     let mut inputs = Vec::new();
     for key in &plan.keys { key.inputs(&mut inputs); }
     if inputs.contains(&col) { return Ok(false); }
@@ -59,7 +69,7 @@ pub(super) fn stream_filter(
     // other cached inputs with a sequence of one-use dictionaries.
     use std::sync::atomic::{AtomicUsize, Ordering};
     store.tick = store.tick.wrapping_add(1);
-    let allowance = store.capacity / live.len();
+    let allowance = store.capacity / live.len() / if sparse { 4 } else { 1 };
     let previous: Vec<_> = live.iter().map(|&p| {
         let cached = store.cached_page((p, col), false, None);
         (cached, Mutex::new(selected[p].take()))
@@ -67,14 +77,25 @@ pub(super) fn stream_filter(
     let read = |j: usize, buffer: &mut Arc<Vec<u8>>| {
         let p = live[j];
         let len = batches[p].len;
+        let before = previous[j].1.lock().unwrap().take();
+        let mut partial = false;
         let page = match &previous[j].0 {
             Some(page) => page.clone(),
+            None if sparse && store.validated_text[col] => {
+                // A previous complete read checked all offsets and UTF-8.
+                // Read the distinct requested spellings in physical order,
+                // without admitting a partial dictionary into the cache.
+                let path = store.root.join(p.to_string()).join(col.to_string());
+                let page = Page::load(&path, len, true, true)?;
+                let ids = selected_ids(&page, before.as_deref().unwrap());
+                partial = true;
+                Arc::new(store.project_dictionary(p, col, &page, &ids)?)
+            }
             None => {
                 let path = store.root.join(p.to_string()).join(col.to_string());
                 Arc::new(Page::load_with_buffer(&path, len, true, false, Some((buffer, allowance)))?)
             }
         };
-        let before = previous[j].1.lock().unwrap().take();
         let rows = match super::constant_test(&page, test) {
             Some(true) => before,
             Some(false) => Some(Vec::new()),
@@ -82,7 +103,7 @@ pub(super) fn stream_filter(
         };
         // Retain small complete dictionaries if the budget permits.
         // Recycled buffers and projected dictionaries never enter the cache.
-        if previous[j].0.is_none() && page.size() <= allowance {
+        if !partial && previous[j].0.is_none() && page.size() <= allowance {
             return Ok::<_, String>((p, rows, Some(page), true));
         }
         if (!bytes && !lengths) || rows.as_ref().is_some_and(Vec::is_empty) {
@@ -92,6 +113,8 @@ pub(super) fn stream_filter(
             Dictionary { offsets: page.text.as_ref().unwrap().offsets.clone(), bytes: None }
         } else if store.constrained && let Some(ids) = &rows && let Some(compact) = page.sparse_text(len, ids) {
             return Ok((p, rows, Some(Arc::new(compact)), false));
+        } else if partial {
+            return Ok((p, rows, Some(page), false));
         } else if let Some(ids) = &rows && ids.len() < len / 16 {
             selected_text(&page, ids)
         } else {
@@ -115,6 +138,11 @@ pub(super) fn stream_filter(
     });
     let mut pages: Vec<_> = parts.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
     pages.sort_unstable_by_key(|entry| entry.0);
+    // As in fetch_inputs, partial scans and failed reads confer no
+    // validity. A zero cache budget always requires a full validation.
+    if store.capacity > 0 && live.iter().copied().eq(0..batches.len()) {
+        store.validated_text[col] = true;
+    }
     for (p, rows, data, admit) in pages {
         if admit && let Some(page) = &data && store.reserve(page.size()) {
             store.pages.insert((p, col), (page.clone(), store.tick));
