@@ -90,6 +90,8 @@ pub(super) fn stream_filter(
         }
         let text = if !bytes {
             Dictionary { offsets: page.text.as_ref().unwrap().offsets.clone(), bytes: None }
+        } else if store.constrained && let Some(ids) = &rows && let Some(compact) = page.sparse_text(len, ids) {
+            return Ok((p, rows, Some(Arc::new(compact)), false));
         } else if let Some(ids) = &rows && ids.len() < len / 16 {
             selected_text(&page, ids)
         } else {

@@ -1,7 +1,7 @@
 //! Canonicalize physical column values for equality. A code vector has
 //! one entry per input row, in source order. It is independent of filters,
 //! aggregate functions and the other columns in a query.
-use super::{Archive, Batch, Numbers};
+use super::{Archive, Batch, Numbers, Page, Result, plan::{Field, Plan, Scalar, Test}};
 use crate::{fast_hash::{FastBuildHasher, FlatGroupTable, mix64}, pool};
 use std::{hash::{BuildHasher, Hash}, sync::Arc};
 
@@ -88,18 +88,40 @@ impl Codes {
         self.ids.iter().map(|x| 4 * x.capacity()).sum()
     }
 
-    pub(super) fn strings(batches: &[Batch], col: usize) -> Self {
+    fn dictionaries(batches: &[Batch], col: usize) -> (Vec<Vec<u32>>, usize, Option<u32>) {
         let dicts: Vec<_> = batches.iter().map(|b| b.page(col).text.as_ref().unwrap()).collect();
         let sizes: Vec<_> = dicts.iter().map(|d| d.len()).collect();
         let (maps, len) = unify(&sizes, |p, i| dicts[p].get(i));
         let empty = dicts.iter().zip(&maps).find_map(|(dict, map)| {
             dict.offsets.windows(2).position(|v| v[0] == v[1]).map(|i| map[i])
         });
+        (maps, len, empty)
+    }
+
+    pub(super) fn strings(batches: &[Batch], col: usize) -> Self {
+        let (maps, len, empty) = Self::dictionaries(batches, col);
         let ids = pool::collect_parallel(batches.len(), |i| {
             let page = batches[i].page(col);
             (0..batches[i].len).map(|j| maps[i][page.values.get(j) as usize]).collect()
         });
         Self { ids, len, empty }
+    }
+
+    // Once the local dictionaries agree, release their bytes before
+    // expanding any per-row IDs. Each worker releases the old vector as
+    // soon as it has translated that partition.
+    fn consume_strings(input: Vec<Batch>, col: usize) -> Self {
+        let (maps, len, empty) = Self::dictionaries(&input, col);
+        let mut pages: Vec<_> = input.into_iter().zip(maps).map(|(b, map)| {
+            (Some(b.page(col).values.clone()), b.len, map)
+        }).collect();
+        pool::for_each_chunk_mut(&mut pages, pool::query_threads(0), |_, chunk| {
+            for (values, rows, map) in chunk {
+                let ids = values.take().unwrap();
+                *map = (0..*rows).map(|i| map[ids.get(i) as usize]).collect();
+            }
+        });
+        Self { ids: pages.into_iter().map(|(_, _, ids)| ids).collect(), len, empty }
     }
 
     pub(super) fn integers(batches: &[Batch], col: usize) -> Option<Self> {
@@ -126,37 +148,43 @@ impl Codes {
             if unique > 32_000 { return None; }
         }
         let local = pool::collect_parallel(batches.len(), |i| {
-            let batch = &batches[i];
-            let mut keys = Vec::new();
-            let page = batch.page(col);
-            if let Some((lo, hi)) = page.bounds
-                && hi.abs_diff(lo) < (batch.len / 2).min(262_144) as u64
-            {
-                // Even when the global range is sparse, this partition
-                // can use a bounded local integer-to-code table.
-                let mut map = vec![u32::MAX; (hi - lo) as usize + 1];
-                let ids = map_codes(&page.values, |x| {
-                    let id = &mut map[(x - lo) as usize];
-                    if *id == u32::MAX {
-                        *id = keys.len() as u32;
-                        keys.push(x as u64);
-                    }
-                    *id
-                });
-                return (keys, ids);
-            }
-            let mut table = FlatGroupTable::with_capacity((batch.len / 8).max(64));
-            let ids = map_codes(&page.values, |x| {
-                let key = x as u64;
-                let (id, fresh) = table.insert_or_get(key);
-                if fresh { keys.push(key); }
-                id as u32
-            });
-            (keys, ids)
+            Self::local_integers(batches[i].page(col), batches[i].len)
         });
+        Some(Self::merge_integers(local))
+    }
+
+    fn local_integers(page: &Page, rows: usize) -> (Vec<u64>, Vec<u32>) {
+        let mut keys = Vec::new();
+        if let Some((lo, hi)) = page.bounds
+            && hi.abs_diff(lo) < (rows / 2).min(262_144) as u64
+        {
+            // Even when the global range is sparse, this partition
+            // can use a bounded local integer-to-code table.
+            let mut map = vec![u32::MAX; (hi - lo) as usize + 1];
+            let ids = map_codes(&page.values, |x| {
+                let id = &mut map[(x - lo) as usize];
+                if *id == u32::MAX {
+                    *id = keys.len() as u32;
+                    keys.push(x as u64);
+                }
+                *id
+            });
+            return (keys, ids);
+        }
+        let mut table = FlatGroupTable::with_capacity((rows / 8).max(64));
+        let ids = map_codes(&page.values, |x| {
+            let key = x as u64;
+            let (id, fresh) = table.insert_or_get(key);
+            if fresh { keys.push(key); }
+            id as u32
+        });
+        (keys, ids)
+    }
+
+    fn merge_integers(local: Vec<(Vec<u64>, Vec<u32>)>) -> Self {
         if local.len() == 1 {
             let (keys, ids) = local.into_iter().next().unwrap();
-            return Some(Self { ids: vec![ids], len: keys.len(), empty: None });
+            return Self { ids: vec![ids], len: keys.len(), empty: None };
         }
         let (keys, mut pages): (Vec<_>, Vec<_>) = local.into_iter().unzip();
         let sizes: Vec<_> = keys.iter().map(Vec::len).collect();
@@ -169,11 +197,74 @@ impl Codes {
                 for id in ids { *id = map[*id as usize]; }
             }
         });
-        Some(Self { ids: pages, len, empty: None })
+        Self { ids: pages, len, empty: None }
     }
 }
 
 impl Archive {
+    // Build local IDs while a single partition is in hand. Discard the
+    // original integers before allocating global maps or reading the next
+    // column. A sample can decline this strategy, never change equality.
+    fn stream_integers(&self, col: usize) -> Result<Option<Codes>> {
+        let page = |p: usize| {
+            let path = self.root.join(p.to_string()).join(col.to_string());
+            Page::load(&path, self.rows[p], false, false)
+        };
+        let first = page(0)?;
+        let rows = self.rows[0];
+        if rows >= 32_768 {
+            let mut sample = FlatGroupTable::with_capacity(32_768);
+            let unique = (0..32_768).filter(|&i| sample.insert_or_get(first.values.get(i) as u64).1).count();
+            if unique > 16_384 { return Ok(None); }
+        }
+        let local = pool::collect_parallel(self.rows.len(), |p| {
+            if p == 0 { return Ok(Codes::local_integers(&first, rows)); }
+            Ok(Codes::local_integers(&page(p)?, self.rows[p]))
+        }).into_iter().collect::<Result<Vec<_>>>()?;
+        drop(first);
+        Ok(Some(Codes::merge_integers(local)))
+    }
+
+    // On a constrained reader, obtain equality-only inputs one at a
+    // time. This avoids pinning every raw key during canonicalization.
+    // Leave selective numeric predicates and deferred measures alone.
+    pub(super) fn prepare_equalities(&mut self, plan: &Plan, batches: &mut [Batch], allowed: &[bool]) -> Result<()> {
+        if self.rows.iter().sum::<usize>() < 65_536
+            || !plan.filters.iter().all(|(_, t)| matches!(t, Test::Text(s, true) if s.is_empty()) || matches!(t, Test::Contains(..)))
+        {
+            return Ok(());
+        }
+        let mut cols = Vec::new();
+        let selective = plan.filters.iter().any(|(_, t)| matches!(t, Test::Contains(..)));
+        if !selective {
+            for field in &plan.fields {
+                if let Field::Distinct(Scalar::Number(c, _) | Scalar::Text(c)) = field {
+                    cols.push(*c);
+                }
+            }
+        }
+        if !cols.is_empty() || plan.keys.len() == 1 || plan.keys.iter().any(|k| matches!(k, Scalar::Text(_))) {
+            for key in &plan.keys {
+                if let Scalar::Number(c, _) | Scalar::Text(c) = key { cols.push(*c); }
+            }
+        }
+        for c in cols {
+            if !allowed[c] || self.codes.contains_key(&c) || batches[0].codes[c].is_some() { continue; }
+            let ids = if self.columns[c].1 {
+                let mut input = self.batches();
+                self.fetch(&mut input, &[c], &(0..batches.len()).collect::<Vec<_>>())?;
+                Codes::consume_strings(input, c)
+            } else {
+                let Some(ids) = self.stream_integers(c)? else { continue; };
+                ids
+            };
+            let ids = Arc::new(ids);
+            self.cache_codes(c, &ids);
+            for b in &mut *batches { b.codes[c] = Some(ids.clone()); }
+        }
+        Ok(())
+    }
+
     // A pruned query may have read only some physical frames. Retain
     // those immutable inputs under the same budget as complete columns.
     // Replacement must retire the previous charge exactly once.

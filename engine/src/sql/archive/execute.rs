@@ -555,6 +555,22 @@ fn prepare(
         live.retain(|&p| selected[p].as_ref().is_none_or(|r| !r.is_empty()));
     }
 
+    // After filtering, row offsets suffice for predicate-only inputs.
+    // Release the query's references before loading the grouping keys.
+    // The normal input cache can still retain complete pages and codes.
+    if store.constrained && !plan.filters.is_empty() {
+        let mut required = Vec::new();
+        for x in plan.keys.iter().chain(plan.fields.iter().filter_map(Field::input)) {
+            x.inputs(&mut required);
+        }
+        for &(c, _) in &plan.filters {
+            if required.contains(&c) { continue; }
+            for batch in &mut *batches {
+                batch.pages[c] = None;
+                batch.codes[c] = None;
+            }
+        }
+    }
     let mut key_inputs = Vec::new();
     // Codes are logical inputs for grouping, but their physical data has
     // already been loaded. Do not hide them from repeated_input below.
@@ -609,9 +625,11 @@ fn prepare(
     // The count-ranked pair reducer can hash both raw integers and read
     // just the winning measures. Under memory pressure avoid constructing
     // two extra full-column ID maps before that reduction.
-    let raw_pair = store.index.is_none() && n.saturating_mul(64) > store.memory_target
+    // The maps cover the input, including rows excluded by a filter.
+    let raw_pair = store.index.is_none()
         && matches!(&plan.keys[..], [Scalar::Number(a, _), Scalar::Number(b, _)] if a != b)
-        && can_defer_measures(plan) && !plan.fields.iter().any(|f| matches!(f, Field::Distinct(_)));
+        && can_defer_measures(plan) && !plan.fields.iter().any(|f| matches!(f, Field::Distinct(_)))
+        && store.rows.iter().sum::<usize>().saturating_mul(64) > store.memory_target;
     if n > 0 && !raw_pair {
         // A moderately selective scan can still group millions of rows.
         // Choose the dense path from the current query's coverage so warm
@@ -1530,6 +1548,29 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
 #[cfg(test)]
 mod tests {
     use super::{Arc, Batch, Groups, Numbers, Page, Partitioned, Row, Scalar, Tagged, Work, job_step};
+
+    #[test]
+    fn sparse_projection_relabels_only_selected_rows_and_checks_id_width() {
+        let n = 32_768 * 16;
+        let offsets = (0..=32_768).map(|i| i * 2).collect::<Vec<i32>>();
+        let bytes = (0..32_768).flat_map(|i| [b'A' + (i % 26) as u8, b'a' + (i / 26 % 26) as u8]).collect::<Vec<_>>();
+        let text = super::super::Dictionary { offsets: offsets.into(), bytes: Some(bytes.into()) };
+        let ids = (0..n).map(|i| (i / 16) as i32).collect::<Vec<_>>();
+        let page = Page { values: Numbers::Int(ids.into()), text: Some(text), bounds: None, blocks: vec![], window: None };
+        for count in [0, 1, 255, 256, 32_767, 32_768] {
+            let rows: Vec<_> = (0..count).map(|i| i * 16 + 15).collect();
+            if count == 32_768 {
+                assert!(page.sparse_text(n, &rows).is_none());
+                continue;
+            }
+            let projected = page.sparse_text(n, &rows).unwrap();
+            assert_eq!(matches!(projected.values, Numbers::Byte(_)), count <= 255);
+            for i in rows {
+                assert_eq!(projected.string(i as usize), page.string(i as usize));
+                assert_eq!(projected.string(i as usize - 1), b"");
+            }
+        }
+    }
 
     #[test]
     fn dictionary_frequencies_preserve_first_rows_in_selected_ranges() {

@@ -170,7 +170,7 @@ impl Archive {
     pub(super) fn indexed_keys(
         &mut self, plan: &mut Plan, batches: &mut [Batch], selected: &mut [Option<Vec<u32>>],
     ) -> Result<()> {
-        if !plan.aggregate || (self.index.is_none() && self.codes.is_empty()) { return Ok(()); }
+        if !plan.aggregate || (self.index.is_none() && self.codes.is_empty() && !self.constrained) { return Ok(()); }
         // Use precisely the same pruning proof as the predicate pass. Do
         // not open a large equality stream for a pruned date or tenant.
         let mut needed = vec![true; self.rows.len()];
@@ -213,10 +213,14 @@ impl Archive {
         for (c, t) in &plan.filters {
             if !matches!(t, Test::Text(s, _) if s.is_empty()) { use_ids[*c] = false; }
         }
+        if self.constrained && self.index.is_none() {
+            self.prepare_equalities(plan, batches, &use_ids)?;
+        }
         for (c, enabled) in use_ids.iter_mut().enumerate() {
             if !*enabled { continue; }
             *enabled = match &self.index {
                 Some(index) => index.columns[c] & IDS != 0,
+                None if batches[0].codes[c].is_some() => true,
                 // A previous scan may already have canonicalized every
                 // row of this column. Bind those immutable inputs before
                 // fetching raw pages can evict them from a small cache.
@@ -242,7 +246,9 @@ impl Archive {
             self.tick = self.tick.wrapping_add(1);
             // Every source partition is nonempty. A vacant frame marks
             // a partition skipped by an earlier range predicate.
-            let codes = if let Some((codes, age)) = self.codes.get_mut(&c)
+            let codes = if let Some(ids) = &batches[0].codes[c] {
+                ids.clone()
+            } else if let Some((codes, age)) = self.codes.get_mut(&c)
                 && needed.iter().zip(&codes.ids).all(|(&want, page)| !want || !page.is_empty())
             {
                 *age = self.tick;

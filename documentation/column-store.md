@@ -61,6 +61,10 @@ The default decoded-input cache is 512 MiB per handle. Set `KRUSTDB_COLUMN_CACHE
 
 The reader leaves at least half its memory target outside the input cache. It uses the smallest available limit from physical memory, the configured workspace and the Linux cgroup memory ceiling when exposed at the cgroup root. To plan for a smaller share, set `KRUSTDB_COLUMN_MEMORY_BYTES` to a positive byte count or call `Archive::open_with_memory_target(path, cache_bytes, memory_bytes)`. This target guides planning. It cannot guarantee a process-wide memory bound.
 
+When the memory target provides less than 24 bytes per input row, the reader reduces its cache for wider scans and grouping by URL host. At 2 GiB for 100 million rows these queries retain at most 128 MiB. Narrow scans can use a larger share again, up to one quarter of the target for a single ordinary input or half for one or two indexed inputs.
+
+On these smaller readers, the engine can build equality codes one column at a time and release columns used only for filters before fetching the grouping keys. Sparse string projections keep just the selected dictionary entries. For short pages ranked by count over two wide numeric keys, the engine can process subsets of the hash buckets in separate passes and merge their winners before applying the offset. These choices trade additional reads for lower peak memory.
+
 On a constrained reader, large text frequency queries can scan a dictionary column twice. The first pass finds upper bounds for the number of rows belonging to each possible key. The second compares the full bytes of possible winners, keeping ties. This saves space at the cost of extra reads. If the bounds cannot eliminate groups, the reader can still use the ordinary grouping plan.
 
 Even without a `scan/` directory, a handle can retain the per-row equality codes it builds for a column. Later queries can reuse them for grouping and distinct counts within the same cache budget. The reader evaluates filters and aggregates on each request. Worker scratch space and filtered text projections are local to the current query.

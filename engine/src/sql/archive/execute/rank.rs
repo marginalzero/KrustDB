@@ -110,12 +110,27 @@ pub(super) fn wide_pairs<'a>(
     // without multiplying the fan-out for large unfiltered scans.
     let target = pool::query_threads(0).saturating_mul(4).min(rows / 4096);
     let slots = rows.div_ceil(65_536).max(target).clamp(1, 1024).next_power_of_two();
+    // A wide pair can hold 16 bytes of keys and eight bytes of temporary
+    // row references per row. For short pages under memory pressure, pay
+    // for more passes instead of keeping every reference at once.
+    let cap = plan.skip + plan.take;
+    let parts = if Archive::needs_bounded_scan(rows, store.memory_target) && cap <= 128 {
+        bounded_pairs([a, b], plan, batches, jobs, slots.max(2), cap)
+    } else {
+        pair_pages([a, b], batches, jobs, slots, 0, slots)
+    };
+    counts(store, plan, batches, &parts, deferred, sizes)
+}
+
+fn pair_pages(
+    [a, b]: [&Scalar; 2], batches: &[Batch], jobs: &[Work], slots: usize, start: usize, width: usize,
+) -> Partitioned<Tagged> {
     let mask = slots - 1;
     let pages = pool::collect_parallel(jobs.len(), |p| {
         let job = &jobs[p];
         let batch = &batches[job.part];
         let cap = job.range.len().div_ceil(slots);
-        let mut parts: Vec<Vec<Tagged>> = (0..slots).map(|_| Vec::with_capacity(cap + cap / 8)).collect();
+        let mut parts: Vec<Vec<Tagged>> = (0..width).map(|_| Vec::with_capacity(cap + cap / 8)).collect();
         enum Slice<'b> {
             Byte(&'b [u8]),
             Short(&'b [i16]),
@@ -135,9 +150,19 @@ pub(super) fn wide_pairs<'a>(
         };
         #[inline(always)]
         fn scatter<FA: Fn(usize) -> u64, FB: Fn(usize) -> u64>(
-            job: &Work, mask: usize, parts: &mut [Vec<Tagged>], fa: FA, fb: FB,
+            job: &Work, mask: usize, start: usize, parts: &mut [Vec<Tagged>], fa: FA, fb: FB,
         ) {
             let part = job.part;
+            if parts.len() != mask + 1 {
+                for row in job.iter() {
+                    let i = row.offset();
+                    let hash = crate::fast_hash::mix128((fa(i) as u128) << 64 | fb(i) as u128);
+                    if let Some(page) = parts.get_mut((hash as usize & mask).wrapping_sub(start)) {
+                        page.push(Tagged((hash >> 16) as u32, row));
+                    }
+                }
+                return;
+            }
             if let Some(rows) = &job.rows {
                 for &off in &rows[job.range.clone()] {
                     let i = off as usize;
@@ -154,11 +179,11 @@ pub(super) fn wide_pairs<'a>(
         macro_rules! dispatch_b {
             ($fa:expr, $sb:expr) => {
                 match $sb {
-                    Slice::Byte(v) => scatter(job, mask, &mut parts, $fa, |i| u64::from(v[i])),
-                    Slice::Short(v) => scatter(job, mask, &mut parts, $fa, |i| i64::from(v[i]) as u64),
-                    Slice::Int(v) => scatter(job, mask, &mut parts, $fa, |i| i64::from(v[i]) as u64),
-                    Slice::Long(v) => scatter(job, mask, &mut parts, $fa, |i| v[i] as u64),
-                    Slice::Code(v) => scatter(job, mask, &mut parts, $fa, |i| u64::from(v[i])),
+                    Slice::Byte(v) => scatter(job, mask, start, &mut parts, $fa, |i| u64::from(v[i])),
+                    Slice::Short(v) => scatter(job, mask, start, &mut parts, $fa, |i| i64::from(v[i]) as u64),
+                    Slice::Int(v) => scatter(job, mask, start, &mut parts, $fa, |i| i64::from(v[i]) as u64),
+                    Slice::Long(v) => scatter(job, mask, start, &mut parts, $fa, |i| v[i] as u64),
+                    Slice::Code(v) => scatter(job, mask, start, &mut parts, $fa, |i| u64::from(v[i])),
                 }
             };
         }
@@ -172,7 +197,31 @@ pub(super) fn wide_pairs<'a>(
         }
         parts
     });
-    counts(store, plan, batches, &Partitioned { slots, pages, exact: false }, deferred, sizes)
+    Partitioned { slots: width, pages, exact: false }
+}
+
+// Equal pairs always occupy the same slot and therefore the same pass.
+// A global top-k entry must be in its pass's top k. Keep the entire
+// originating slot, including ties and collisions, for the normal exact
+// reduction and measure replay. Apply OFFSET only after the global merge.
+fn bounded_pairs(
+    [a, b]: [&Scalar; 2], plan: &Plan, batches: &[Batch], jobs: &[Work], slots: usize, cap: usize,
+) -> Partitioned<Tagged> {
+    let width = slots / 2;
+    let desc = plan.order[0].1;
+    let mut retained = vec![vec![Vec::new(); slots]; jobs.len()];
+    for start in (0..slots).step_by(width) {
+        let mut pass = pair_pages([a, b], batches, jobs, slots, start, width);
+        let best = best_counts(plan, batches, &pass, desc, cap, 0);
+        let mut keep = vec![false; width];
+        for e in best { keep[e.hash as usize & (width - 1)] = true; }
+        for (input, output) in pass.pages.iter_mut().zip(&mut retained) {
+            for (i, bucket) in input.iter_mut().enumerate() {
+                if keep[i] { output[start + i] = std::mem::take(bucket); }
+            }
+        }
+    }
+    Partitioned { slots, pages: retained, exact: false }
 }
 
 fn can_gather_deferred(store: &Archive, plan: &Plan, deferred: &[usize]) -> bool {

@@ -348,8 +348,8 @@ fn unindexed_text_filters_retain_only_the_current_query_projection() {
     let expected: Vec<_> = queries.iter().map(|s| reference.query(s).unwrap().rows).collect();
     assert_eq!(expected[0], vec![vec![N(64)]]);
     assert_eq!(expected[1][0], vec![N(0), text("hit-small"), text("hit-ü"), N(32)]);
-    for budget in [0, 8192, 140_000] {
-        let mut db = Archive::open(root, budget).unwrap();
+    for (budget, limit) in [(0, usize::MAX), (8192, usize::MAX), (140_000, usize::MAX), (8192, 1 << 18)] {
+        let mut db = Archive::open_with_memory_target(root, budget, limit).unwrap();
         for i in (0..queries.len()).chain((0..queries.len()).rev()) {
             assert_eq!(db.query(queries[i]).unwrap().rows, expected[i], "{}", queries[i]);
             assert!(db.cached_bytes() <= budget);
@@ -943,6 +943,125 @@ fn wide_pair_ranking_retains_rare_duplicates_and_earliest_singletons() {
             let mut db = Archive::open(root, budget).unwrap();
             assert_eq!(db.query(query).unwrap().rows, want);
             assert_eq!(db.query(&format!("{query} OFFSET 1")).unwrap().rows[..3], want[1..]);
+            let mut small = Archive::open_with_memory_target(root, budget, 1 << 20).unwrap();
+            assert_eq!(small.query(query).unwrap().rows, want);
+            assert_eq!(small.query(&format!("{query} OFFSET 1")).unwrap().rows[..3], want[1..]);
+            assert!(small.cached_bytes() <= budget.min(1 << 16));
+            if indexed && budget != 0 {
+                for _ in 0..2 {
+                    small.query("SELECT SUM(v) FROM events").unwrap();
+                    assert!(small.cached_bytes() >= n * 4);
+                    small.query("SELECT SUM(a), SUM(b), SUM(v) FROM events").unwrap();
+                    assert!(small.cached_bytes() <= 1 << 16);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn constrained_equality_scans_keep_filters_distinct_keys_and_measures_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 32_771usize;
+    fs::write(root.join("columns"), format!(
+        "KrustColumns1 t\n{n} {n} {n}\na long\nb long\nlabel text\nvalue long\n"
+    )).unwrap();
+    for p in 0..3 {
+        let part = root.join(p.to_string());
+        fs::create_dir(&part).unwrap();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let mut ids = Vec::new();
+        let mut values = Vec::new();
+        for i in 0..n {
+            let pos = i + p * n;
+            a.push(match pos % 149 {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                v => v as i64 * 7_000_000_000 - 280_000_000_000,
+            });
+            b.push((i % 51) as i16 - 23);
+            ids.push(((pos + p) % 5) as u8);
+            values.push((pos as i32 - 41_000) * 19);
+        }
+        vector(&part, "0", Column::Longs(a.into()));
+        vector(&part, "1", Column::Shorts(b.into()));
+        vector(&part, "2", Column::Bytes(ids.into()));
+        let words = if p == 1 { ["w", "", "é", "ab", "é"] } else { ["", "é", "w", "", "ab"] };
+        let mut off = vec![0];
+        for word in words { off.push(*off.last().unwrap() + word.len() as i32); }
+        vector(&part, "2.off", Column::Ints(off.into()));
+        vector(&part, "2.str", Column::Bytes(words.concat().into_bytes().into()));
+        vector(&part, "3", Column::Ints(values.into()));
+    }
+    let queries = [
+        "SELECT COUNT(DISTINCT a), COUNT(DISTINCT label) FROM t",
+        "SELECT b, COUNT(DISTINCT a) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 4",
+        "SELECT b, SUM(value), COUNT(*), COUNT(DISTINCT a) FROM t GROUP BY b ORDER BY 3 DESC LIMIT 7",
+        "SELECT label, COUNT(DISTINCT a) AS n FROM t WHERE label <> '' GROUP BY label ORDER BY n DESC LIMIT 2",
+        "SELECT a,label,COUNT(*) AS n FROM t GROUP BY a,label ORDER BY n DESC LIMIT 3 OFFSET 1",
+        "SELECT label,a,COUNT(*) FROM t GROUP BY label,a LIMIT 7",
+        "SELECT b, label, COUNT(DISTINCT a) FROM t WHERE label <> '' GROUP BY b,label ORDER BY 3 DESC LIMIT 5",
+        "SELECT b, COUNT(DISTINCT a), SUM(b) FROM t WHERE label LIKE '%a%' GROUP BY b ORDER BY 2 DESC LIMIT 9",
+        "SELECT label, COUNT(*), MIN(label), SUM(b) FROM t WHERE label <> '' GROUP BY label ORDER BY 2 DESC",
+        "SELECT b,COUNT(*) FROM t GROUP BY b ORDER BY b",
+        "SELECT a, COUNT(DISTINCT a) FROM t WHERE value > 0 GROUP BY a ORDER BY a LIMIT 6",
+    ];
+    let mut normal = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| normal.query(q).unwrap()).collect();
+    assert_eq!(expected[0].rows, vec![vec![N(149), N(4)]]);
+    for budget in [0, 1 << 25] {
+        let mut db = Archive::open_with_memory_target(root, budget, 1 << 20).unwrap();
+        for i in (0..queries.len()).chain((0..queries.len()).rev()) {
+            assert_eq!(db.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(db.cached_bytes() <= budget.min(1 << 18));
+        }
+    }
+}
+
+#[test]
+fn low_memory_pair_ranking_merges_passes_before_offset_and_measure_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sizes = ["65537"; 10].join(" ");
+    fs::write(root.join("columns"), format!("KrustColumns1 t\n{sizes}\na long\nb long\nv long\n")).unwrap();
+    for p in 0..10i32 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let (mut a, mut b, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..65_537i32 {
+            let n = p * 65_537 + i;
+            let x = match i {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                _ if n % 127 == 0 => i64::from(n % 5),
+                _ => 1_000_000_000_000 + i64::from(n),
+            };
+            a.push(x);
+            b.push((n % 7) as u8);
+            v.push((n % 157) - 82);
+        }
+        vector(&path, "0", Column::Longs(a.into()));
+        vector(&path, "1", Column::Bytes(b.into()));
+        vector(&path, "2", Column::Ints(v.into()));
+    }
+    let queries = [
+        "SELECT a,b,COUNT(*) AS n,SUM(v) FROM t GROUP BY a,b ORDER BY n DESC LIMIT 1",
+        "SELECT a,b,COUNT(*) AS n,SUM(v),AVG(v) FROM t GROUP BY a,b ORDER BY n DESC LIMIT 5 OFFSET 3",
+        "SELECT a,b,COUNT(*) AS n,SUM(v) FROM t WHERE v > 0 GROUP BY a,b HAVING COUNT(*) > 2 ORDER BY n DESC LIMIT 3 OFFSET 2",
+        "SELECT a,b,COUNT(*) AS n,MIN(v),MAX(v) FROM t GROUP BY a,b ORDER BY n LIMIT 10 OFFSET 3",
+        "SELECT a,b,COUNT(*) AS n FROM t GROUP BY a,b HAVING COUNT(*) > 800 ORDER BY n DESC LIMIT 3",
+    ];
+    let mut normal = Archive::open(root, 1 << 26).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| normal.query(q).unwrap()).collect();
+    assert!(expected[4].rows.is_empty());
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        let mut constrained = Archive::open_with_memory_target(root, 1 << 25, 4 << 20).unwrap();
+        for (q, reference) in queries.iter().zip(&expected) {
+            assert_eq!(&constrained.query(q).unwrap(), reference, "{q}");
+            assert!(constrained.cached_bytes() <= 2 << 20);
         }
     }
 }
@@ -1284,8 +1403,8 @@ fn substring_index_is_exact_across_boundaries_and_cache_evictions() {
     assert_eq!(expected[13], vec![vec![N(1)]]);
     Archive::build_index(root).unwrap();
     assert!(root.join("scan/1.grams").is_file());
-    for capacity in [0, 32 << 10, 32 << 20] {
-        let mut db = Archive::open(root, capacity).unwrap();
+    for (capacity, limit) in [(0, usize::MAX), (32 << 10, usize::MAX), (32 << 20, usize::MAX), (32 << 20, 1 << 16)] {
+        let mut db = Archive::open_with_memory_target(root, capacity, limit).unwrap();
         for i in (0..sql.len()).chain((0..sql.len()).rev()) {
             assert_eq!(db.query(sql[i]).unwrap().rows, expected[i], "{}", sql[i]);
             assert!(db.cached_bytes() <= capacity);

@@ -165,6 +165,9 @@ pub(super) fn apply(store: &mut Archive, plan: &Plan, batches: &mut [Batch], liv
         let path = store.root.join(p.to_string()).join(format!("{col}.str"));
         let (keep, projection) = matching(page, (&bits, &sparse), &finder, neg, &path, cache, project)?;
         let hits = select_rows(page, &keep, selected[p].as_deref());
+        let projection = if store.constrained {
+            projection.map(|page| page.sparse_text(b.len, &hits).unwrap_or(page))
+        } else { projection };
         Ok((hits, projection))
     });
     for (&p, result) in live.iter().zip(output) {

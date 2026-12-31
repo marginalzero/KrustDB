@@ -29,6 +29,8 @@ pub struct Archive {
     ranges: HashMap<usize, CachedRanges>,
     tick: u64,
     capacity: usize,
+    cache_limit: usize,
+    constrained: bool,
     memory_target: usize,
     used: usize,
 }
@@ -116,6 +118,37 @@ struct Page {
 }
 
 impl Page {
+    // Only selected rows will be read again. Recode their spellings into
+    // a small, query-local dictionary and leave all other rows at zero.
+    // A spelling is copied at most once, so offsets still fit in i32.
+    fn sparse_text(&self, len: usize, rows: &[u32]) -> Option<Self> {
+        if rows.len() > (len / 16).min(i16::MAX as usize) { return None; }
+        let dict = self.text.as_ref().unwrap();
+        let mut map = vec![0i16; dict.len()];
+        let mut offsets = vec![0, 0];
+        let mut bytes = Vec::new();
+        let mut code = |i: usize| {
+            let id = self.values.get(i) as usize;
+            if map[id] == 0 {
+                map[id] = (offsets.len() - 1) as i16;
+                bytes.extend_from_slice(dict.get(id));
+                offsets.push(bytes.len() as i32);
+            }
+            map[id]
+        };
+        let values = if rows.len() <= u8::MAX as usize {
+            let mut ids = vec![0u8; len];
+            for &i in rows { ids[i as usize] = code(i as usize) as u8; }
+            Numbers::Byte(ids.into())
+        } else {
+            let mut ids = vec![0i16; len];
+            for &i in rows { ids[i as usize] = code(i as usize); }
+            Numbers::Short(ids.into())
+        };
+        let text = Dictionary { offsets: offsets.into(), bytes: Some(bytes.into()) };
+        Some(Self { values, text: Some(text), bounds: None, blocks: Vec::new(), window: None })
+    }
+
     fn size(&self) -> usize {
         self.values.size() + self.blocks.capacity() * size_of::<(i64, i64)>()
             + self.text.as_ref().map_or(0, |d| d.offsets.len() * 4 + d.bytes.as_ref().map_or(0, |v| v.len()))
@@ -199,6 +232,12 @@ fn identifier(value: &str) -> bool {
 }
 
 impl Archive {
+    // Two wide integer keys and a tagged row reference can occupy 24
+    // bytes per row before accounting for filters, payloads or results.
+    fn needs_bounded_scan(rows: usize, target: usize) -> bool {
+        rows.saturating_mul(24) > target
+    }
+
     /// Open an archive written in the KrustColumns1 layout. The budget
     /// limits cached input payloads, not live query scratch or results.
     pub fn open(root: &Path, cache_bytes: usize) -> Result<Self> {
@@ -211,9 +250,6 @@ impl Archive {
     pub fn open_with_memory_target(root: &Path, cache_bytes: usize, memory_bytes: usize) -> Result<Self> {
         if memory_bytes == 0 { return Err("memory target must be positive".into()); }
         let memory_target = memory_bytes.min(crate::memory::archive_memory());
-        // Keep room for the current scan and for reductions that outlive
-        // evicted input pages. A zero cache request always stays disabled.
-        let cache_bytes = cache_bytes.min(memory_target / 2);
         let path = root.join("columns");
         let manifest = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut lines = manifest.lines();
@@ -225,6 +261,8 @@ impl Archive {
         if rows.is_empty() || rows.len() > 4096 {
             return Err("expected 1 to 4096 partitions".into());
         }
+        let constrained = Self::needs_bounded_scan(rows.iter().sum(), memory_target);
+        let cache_bytes = cache_bytes.min(memory_target / 2);
         let mut columns: Vec<(String, bool)> = Vec::new();
         for line in lines {
             let (field, kind) = line.split_once(' ').ok_or("missing field type")?;
@@ -247,7 +285,7 @@ impl Archive {
             root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
             ranges: HashMap::new(),
             blocks: BlockCache::new(block_budget), block_budget,
-            capacity: cache_bytes - block_budget, memory_target, used: 0, tick: 0,
+            capacity: cache_bytes - block_budget, cache_limit: cache_bytes, constrained, memory_target, used: 0, tick: 0,
         })
     }
 
@@ -258,11 +296,37 @@ impl Archive {
         execute::query(self, &mut plan)
     }
 
-    // Text probes touch individual compression blocks, often 1 MiB each
-    // on older archives. Let those blocks borrow space from the page cache
-    // only while that access pattern is active. The total stays fixed.
+    // Leave room for scratch when a scan may hold three or more inputs,
+    // construct equality maps or transform dictionary keys. An indexed
+    // narrow scan can keep using the larger share on the same handle.
+    fn cache_for(&self, plan: &plan::Plan) -> usize {
+        let small = self.memory_target / 16;
+        if !self.constrained || self.cache_limit <= small { return self.cache_limit; }
+        if plan.keys.iter().any(|key| matches!(key, plan::Scalar::Host(_))) {
+            return small;
+        }
+        let mut cols: Vec<_> = plan.filters.iter().map(|p| p.0).collect();
+        for x in &plan.keys { x.inputs(&mut cols); }
+        for (i, f) in plan.fields.iter().enumerate() {
+            if (plan.aggregate || plan.take > 32 || plan.order.iter().any(|&(j, _)| i == j))
+                && let Some(x) = f.input()
+            {
+                x.inputs(&mut cols);
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        match (self.index.is_some(), cols.len()) {
+            (true, 0..=2) => self.cache_limit,
+            (false, 0..=1) => self.cache_limit.min(self.memory_target / 4),
+            _ => small,
+        }
+    }
+
+    // Let text probes borrow space for compression blocks only while
+    // that access pattern is active. Both caches share a single limit.
     fn balance_cache(&mut self, plan: &plan::Plan) {
-        let total = self.capacity + self.block_budget;
+        let total = self.cache_for(plan);
         let probe = plan.filters.iter().any(|(c, t)| {
             matches!(t, plan::Test::Contains(s, false) if s.len() >= 3) && grams::eligible(self, plan, *c)
         });
@@ -273,7 +337,7 @@ impl Archive {
         } else {
             (total / 5).min(256 << 20)
         };
-        if budget == self.block_budget { return; }
+        if budget == self.block_budget && total - budget == self.capacity { return; }
         if self.block_budget == 0 { self.blocks = BlockCache::new(budget); }
         else { self.blocks.resize(budget); }
         self.block_budget = budget;
