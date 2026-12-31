@@ -1,4 +1,4 @@
-//! Two-pass text grouping for readers that cannot hold a complete wide
+//! Bounded text grouping for readers that cannot hold a complete wide
 //! dictionary column and the equality tables for all its spellings.
 use super::{Archive, BinaryOp, Cell, Field, Metric, Page, Plan, Result, Row, Scalar, SqlValue, Test, Winner, Work, compare, frequencies, host, output_groups, pool};
 use crate::fast_hash::FastHashMap;
@@ -32,13 +32,17 @@ impl Group {
 }
 
 impl Input {
+    fn workers(store: &Archive) -> usize {
+        pool::query_threads(0).min(store.rows.len()).min((store.memory_target >> 29).max(1))
+    }
+
     // Read and release each page on its worker. A complete resident page
     // can be reused, but a projected dictionary cannot replace the input.
     fn scan<T: Send>(
         &self, store: &Archive, init: impl Fn() -> T + Sync,
         visit: impl Fn(&mut T, &[u8], &[u8], u32, Row) + Sync,
     ) -> Result<Vec<T>> {
-        let workers = pool::query_threads(0).min(store.rows.len()).min((store.memory_target >> 29).max(1));
+        let workers = Self::workers(store);
         let next = AtomicUsize::new(0);
         pool::collect_parallel(workers, |_| {
             let mut local = init();
@@ -75,6 +79,61 @@ impl Input {
 }
 
 type Groups = FastHashMap<Vec<u8>, Group>;
+
+// A tag can reject a group but cannot prove equality. For an untransformed
+// dictionary key, a local spelling is fully represented by its first row
+// and frequency. Refine the coarse bounds with more hash bits before
+// fetching any strings. Fall back to scanning if either list gets large.
+#[derive(Clone, Copy)]
+struct Mark {
+    tag: u32,
+    count: u32,
+    row: Row,
+}
+
+fn candidate_spellings(
+    parts: Vec<Option<Vec<Mark>>>, upper: &[u32], cutoff: u32, top: usize,
+) -> Option<(Vec<Mark>, u32)> {
+    let mut hot = Vec::new();
+    for page in parts {
+        for m in page? {
+            if upper[m.tag as usize & (upper.len() - 1)] < cutoff { continue; }
+            if hot.len() == 65_536 { return None; }
+            hot.push(m);
+        }
+    }
+    let mut weights = FastHashMap::<u32, u32>::default();
+    for m in &hot { *weights.entry(m.tag).or_default() += m.count; }
+    // For a count-ranked page, first try the highest tag totals. These
+    // are upper bounds. Only the full strings below can prove a cutoff.
+    let threshold = if top > 0 && weights.len() > top {
+        let mut totals: Vec<_> = weights.values().copied().collect();
+        (*totals.select_nth_unstable(weights.len() - top).1).max(cutoff)
+    } else { cutoff };
+    hot.retain(|m| weights[&m.tag] >= threshold);
+    (hot.len() <= 4096).then_some((hot, threshold))
+}
+
+fn gather_groups(store: &Archive, input: &Input, mut marks: Vec<Mark>) -> Result<Groups> {
+    // Keep the directory and current block while reading all candidate
+    // spellings from a given partition, including with caching disabled.
+    marks.sort_unstable_by_key(|m| m.row);
+    let parts: Vec<_> = marks.chunk_by(|a, b| a.row.part() == b.row.part()).collect();
+    let chunks = pool::collect_parallel(parts.len(), |i| {
+        let mut keys = Vec::with_capacity(parts[i].len());
+        let p = parts[i][0].row.part();
+        store.project(p, input.col, parts[i].iter().map(|m| m.row.offset()), &mut keys)?;
+        Ok(keys)
+    }).into_iter().collect::<Result<Vec<_>>>()?;
+    let mut groups = Groups::default();
+    for (m, value) in marks.iter().zip(chunks.into_iter().flatten()) {
+        let SqlValue::Varchar(text) = value else { return Err("expected text key".into()) };
+        let key = text.as_bytes();
+        let group = if let Some(g) = groups.get_mut(key) { g } else { groups.entry(key.to_vec()).or_default() };
+        group.add(m.count, m.row, key.len() as u64 * u64::from(m.count), key, key, input);
+    }
+    Ok(groups)
+}
 
 pub(super) fn text_groups(store: &mut Archive, plan: &Plan) -> Result<Option<Vec<Vec<SqlValue>>>> {
     if !plan.aggregate { return Ok(None); }
@@ -127,14 +186,28 @@ pub(super) fn text_groups(store: &mut Archive, plan: &Plan) -> Result<Option<Vec
     // Every key in a bucket has at most its total weight. At least one
     // key has the weight of the largest single local spelling, or more.
     // Distinct buckets witness distinct keys even on hash collisions.
-    let parts = input.scan(store, || vec![(0u32, 0u32); width], |bins, key, _, n, _| {
-        let b = &mut bins[bucket(key)];
+    let workers = Input::workers(store);
+    let limit = (store.memory_target / 4 / workers / size_of::<Mark>()).min(rows.div_ceil(workers));
+    let make = || {
+        let mut marks = Vec::new();
+        let keep = !by_host && limit >= 1024 && marks.try_reserve_exact(limit).is_ok();
+        (vec![(0u32, 0u32); width], keep.then_some(marks))
+    };
+    let parts = input.scan(store, make, |(bins, marks), key, _, n, row| {
+        let tag = Cell::Text(key).hash64() as u32;
+        let b = &mut bins[tag as usize & (width - 1)];
         b.0 += n;
         b.1 = b.1.max(n);
+        if let Some(list) = marks {
+            if list.len() == limit { *marks = None; }
+            else { list.push(Mark { tag, count: n, row }); }
+        }
     })?;
     let mut upper = vec![0u32; width];
     let mut lower = vec![0u32; width];
-    for bins in parts {
+    let mut retained = Vec::with_capacity(parts.len());
+    for (bins, marks) in parts {
+        retained.push(marks);
         for (slot, (total, largest)) in bins.into_iter().enumerate() {
             upper[slot] += total;
             lower[slot] = lower[slot].max(largest);
@@ -148,17 +221,29 @@ pub(super) fn text_groups(store: &mut Archive, plan: &Plan) -> Result<Option<Vec
     // An inconclusive bound is not a reason to discard a spelling.
     if cutoff <= 1 { return Ok(None); }
     if upper.iter().all(|&n| n < cutoff) { return Ok(Some(Vec::new())); }
-    let parts = input.scan(store, Groups::default, |groups, key, raw, n, row| {
-        if upper[bucket(key)] < cutoff { return; }
-        let group = if let Some(g) = groups.get_mut(key) { g } else { groups.entry(key.to_vec()).or_default() };
-        group.add(n, row, raw.len() as u64 * u64::from(n), raw, raw, &input);
-    })?;
-    let mut merged = Groups::default();
-    for part in parts {
-        for (key, g) in part {
-            merged.entry(key).or_default().add(g.count, g.first, g.bytes, &g.min, &g.max, &input);
+    let top = if plan.having.is_none() { cap } else { 0 };
+    let selected = if let Some((marks, threshold)) = candidate_spellings(retained, &upper, cutoff, top) {
+        let groups = gather_groups(store, &input, marks)?;
+        // A collision can inflate a tag total. All excluded groups are
+        // strictly lighter than threshold. If too few exact groups reach
+        // it, recompute from the original, conservative bucket bounds.
+        let proved = threshold == cutoff || groups.values().filter(|g| g.count >= threshold).count() >= top;
+        proved.then_some(groups)
+    } else { None };
+    let merged = if let Some(groups) = selected { groups } else {
+        let parts = input.scan(store, Groups::default, |groups, key, raw, n, row| {
+            if upper[bucket(key)] < cutoff { return; }
+            let group = if let Some(g) = groups.get_mut(key) { g } else { groups.entry(key.to_vec()).or_default() };
+            group.add(n, row, raw.len() as u64 * u64::from(n), raw, raw, &input);
+        })?;
+        let mut merged = Groups::default();
+        for part in parts {
+            for (key, g) in part {
+                merged.entry(key).or_default().add(g.count, g.first, g.bytes, &g.min, &g.max, &input);
+            }
         }
-    }
+        merged
+    };
     let winners = merged.iter().filter(|(_, g)| {
         plan.having.is_none_or(|(op, n)| compare(op, i64::from(g.count), n))
     }).map(|(key, g)| {

@@ -725,6 +725,48 @@ fn bounded_text_ranking_rechecks_more_spellings_than_hash_buckets() {
 }
 
 #[test]
+fn selective_text_replay_combines_weights_and_checks_exact_spellings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sizes = ["12288"; 4].join(" ");
+    fs::write(root.join("columns"), format!("KrustColumns1 t\n{sizes}\nkeyname text\n")).unwrap();
+    for p in 0..4 {
+        let part = root.join(p.to_string());
+        fs::create_dir(&part).unwrap();
+        let mut ids = Vec::new();
+        let mut ends = vec![0];
+        let mut bytes = Vec::new();
+        for (raw, n) in [("é", 509), ("", 501), ("猫", 400), ("é", 12), ("earliest", 400)] {
+            ids.extend(std::iter::repeat_n(ends.len() as i32 - 1, n));
+            bytes.extend_from_slice(raw.as_bytes());
+            ends.push(bytes.len() as i32);
+        }
+        while ids.len() < 12_288 {
+            ids.push(ends.len() as i32 - 1);
+            bytes.extend_from_slice(format!("part-{p}-{}", ids.len()).as_bytes());
+            ends.push(bytes.len() as i32);
+        }
+        vector(&part, "0", Column::Ints(ids.into()));
+        vector(&part, "0.off", Column::Ints(ends.into()));
+        vector(&part, "0.str", Column::Bytes(bytes.into()));
+    }
+    let sql = [
+        "SELECT keyname, COUNT(*) FROM t GROUP BY keyname ORDER BY 2 DESC LIMIT 3 OFFSET 1",
+        "SELECT keyname,COUNT(*),MIN(keyname),MAX(keyname),SUM(octet_length(keyname)) FROM t WHERE keyname <> '' GROUP BY keyname HAVING COUNT(*) >= 1600 ORDER BY 2 DESC",
+        "SELECT keyname, COUNT(*), AVG(octet_length(keyname)) FROM t GROUP BY keyname HAVING COUNT(*) = 1600 ORDER BY 1 DESC",
+    ];
+    let mut normal = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = sql.iter().map(|q| normal.query(q).unwrap()).collect();
+    assert_eq!(expected[0].rows, vec![vec![text(""), N(2004)], vec![text("猫"), N(1600)], vec![text("earliest"), N(1600)]]);
+    for limit in [1 << 18, 2 << 20] {
+        let mut small = Archive::open_with_memory_target(root, 0, limit).unwrap();
+        for (q, want) in sql.iter().zip(&expected) {
+            assert_eq!(&small.query(q).unwrap(), want, "{q}");
+        }
+    }
+}
+
+#[test]
 fn small_memory_text_groups_check_exact_bytes_weights_ties_and_empty_keys() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

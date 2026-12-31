@@ -176,7 +176,7 @@ impl Archive {
         Ok(Page { values: page.values.clone(), text: Some(text), bounds: None, blocks: Vec::new(), window: None })
     }
 
-    fn project(&self, p: usize, c: usize, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) -> Result<()> {
+    pub(super) fn project(&self, p: usize, c: usize, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) -> Result<()> {
         let text = self.columns[c].1;
         fn from_page(page: &Page, offsets: impl Iterator<Item = usize>, out: &mut Vec<SqlValue>) {
             for i in offsets {
