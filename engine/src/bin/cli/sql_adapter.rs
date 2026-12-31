@@ -40,7 +40,9 @@ pub fn serve_archive(root: &std::path::Path) -> Result<ExitCode, Box<dyn Error>>
     use krustdb_engine::sql::archive::Archive;
     let capacity = std::env::var("KRUSTDB_COLUMN_CACHE_BYTES").ok()
         .map(|s| s.parse::<usize>()).transpose()?.unwrap_or(512 << 20);
-    let mut archive = Archive::open(root, capacity)?;
+    let memory = std::env::var("KRUSTDB_COLUMN_MEMORY_BYTES").ok()
+        .map(|s| s.parse::<usize>()).transpose()?.unwrap_or(usize::MAX);
+    let mut archive = Archive::open_with_memory_target(root, capacity, memory)?;
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let line = line?;

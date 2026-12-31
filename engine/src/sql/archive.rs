@@ -29,6 +29,7 @@ pub struct Archive {
     ranges: HashMap<usize, CachedRanges>,
     tick: u64,
     capacity: usize,
+    memory_target: usize,
     used: usize,
 }
 
@@ -201,6 +202,18 @@ impl Archive {
     /// Open an archive written in the KrustColumns1 layout. The budget
     /// limits cached input payloads, not live query scratch or results.
     pub fn open(root: &Path, cache_bytes: usize) -> Result<Self> {
+        Self::open_with_memory_target(root, cache_bytes, usize::MAX)
+    }
+
+    /// Set a smaller planning target for a reader sharing memory with other
+    /// workloads. This bounds cache admission and guides plan selection.
+    /// It is not a hard ceiling on process memory or on individual results.
+    pub fn open_with_memory_target(root: &Path, cache_bytes: usize, memory_bytes: usize) -> Result<Self> {
+        if memory_bytes == 0 { return Err("memory target must be positive".into()); }
+        let memory_target = memory_bytes.min(crate::memory::archive_memory());
+        // Keep room for the current scan and for reductions that outlive
+        // evicted input pages. A zero cache request always stays disabled.
+        let cache_bytes = cache_bytes.min(memory_target / 2);
         let path = root.join("columns");
         let manifest = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut lines = manifest.lines();
@@ -234,7 +247,7 @@ impl Archive {
             root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
             ranges: HashMap::new(),
             blocks: BlockCache::new(block_budget), block_budget,
-            capacity: cache_bytes - block_budget, used: 0, tick: 0,
+            capacity: cache_bytes - block_budget, memory_target, used: 0, tick: 0,
         })
     }
 

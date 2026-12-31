@@ -1,6 +1,7 @@
 mod dense;
 mod dictionary;
 mod gather;
+mod limited;
 mod rank;
 mod ordered;
 
@@ -605,7 +606,13 @@ fn prepare(
         split_jobs(&mut jobs, p, batches[p].len, selected[p].take(), parts, workers);
     }
     let n: usize = jobs.iter().map(|j| j.range.len()).sum();
-    if n > 0 {
+    // The count-ranked pair reducer can hash both raw integers and read
+    // just the winning measures. Under memory pressure avoid constructing
+    // two extra full-column ID maps before that reduction.
+    let raw_pair = store.index.is_none() && n.saturating_mul(64) > store.memory_target
+        && matches!(&plan.keys[..], [Scalar::Number(a, _), Scalar::Number(b, _)] if a != b)
+        && can_defer_measures(plan) && !plan.fields.iter().any(|f| matches!(f, Field::Distinct(_)));
+    if n > 0 && !raw_pair {
         // A moderately selective scan can still group millions of rows.
         // Choose the dense path from the current query's coverage so warm
         // repeats need no unrelated query to populate their input codes.
@@ -1469,6 +1476,9 @@ fn count_only(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
 pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
     let mut batches = store.batches();
     if plan.take == 0 { return Ok(SqlResult { fields: plan.metadata.clone(), rows: Vec::new() }); }
+    if let Some(rows) = limited::text_groups(store, plan)? {
+        return Ok(SqlResult { fields: plan.metadata.clone(), rows });
+    }
     if let Some(rows) = count_only(store, plan, &mut batches)? {
         return Ok(SqlResult { fields: plan.metadata.clone(), rows });
     }

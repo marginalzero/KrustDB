@@ -59,6 +59,10 @@ The [archive planner](../engine/src/sql/archive/plan.rs) handles single-table pr
 
 The default decoded-input cache is 512 MiB per handle. Set `KRUSTDB_COLUMN_CACHE_BYTES=0` to disable retention. This budget excludes active query data, intermediate results and output. Set `KRUSTDB_THREADS` to control parallelism. Rust callers can use `krustdb_engine::sql::archive::Archive::open(path, cache_bytes)`, `query(sql)`, `cached_bytes()` and `clear()`.
 
+The reader leaves at least half its memory target outside the input cache. It uses the smallest available limit from physical memory, the configured workspace and the Linux cgroup memory ceiling when exposed at the cgroup root. To plan for a smaller share, set `KRUSTDB_COLUMN_MEMORY_BYTES` to a positive byte count or call `Archive::open_with_memory_target(path, cache_bytes, memory_bytes)`. This target guides planning. It cannot guarantee a process-wide memory bound.
+
+On a constrained reader, large text frequency queries can scan a dictionary column twice. The first pass finds upper bounds for the number of rows belonging to each possible key. The second compares the full bytes of possible winners, keeping ties. This saves space at the cost of extra reads. If the bounds cannot eliminate groups, the reader can still use the ordinary grouping plan.
+
 Even without a `scan/` directory, a handle can retain the per-row equality codes it builds for a column. Later queries can reuse them for grouping and distinct counts within the same cache budget. The reader evaluates filters and aggregates on each request. Worker scratch space and filtered text projections are local to the current query.
 
 A complete numeric scan can also retain partition bounds in that budget. Later filters can skip partitions outside the requested range. A filtered count can use a partition's row count when its bounds prove that every row qualifies.

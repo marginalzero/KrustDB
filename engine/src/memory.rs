@@ -83,6 +83,23 @@ pub(crate) fn index_budget() -> usize {
     if limit <= 0 { 0 } else { (limit as usize / 8).max(1) }
 }
 
+/// A planning ceiling, independent of the allocator's hard workspace limit.
+/// Container limits can be much lower than the physical host memory.
+#[cfg(feature = "sql")]
+pub(crate) fn archive_memory() -> usize {
+    let mut limit = usize::try_from(physical_bytes()).unwrap_or(usize::MAX);
+    if let Ok(n) = usize::try_from(budget::limit_bytes()) && n != 0 {
+        limit = limit.min(n);
+    }
+    #[cfg(target_os = "linux")]
+    for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+        if let Ok(s) = std::fs::read_to_string(path) && let Ok(n) = s.trim().parse::<usize>() && n != 0 {
+            limit = limit.min(n);
+        }
+    }
+    limit
+}
+
 /// Returns `true` when `bytes` of temporary scratch memory fit comfortably
 /// within the configured `-w` workspace budget (or when no limit is set).
 pub(crate) fn fits_scratch(bytes: usize) -> bool {

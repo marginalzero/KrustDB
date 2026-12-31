@@ -650,6 +650,94 @@ fn dictionary_top_k_handles_unused_codes_and_duplicate_spellings() {
 }
 
 #[test]
+fn bounded_text_ranking_rechecks_more_spellings_than_hash_buckets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 t\n10011 10011 10011\nk text\n").unwrap();
+    for p in 0..3 {
+        let part = root.join(p.to_string());
+        fs::create_dir(&part).unwrap();
+        let mut bytes = Vec::new();
+        let mut offsets = vec![0i32];
+        let mut codes = Vec::new();
+        // More keys than the small 4096-bucket sketch can distinguish.
+        // The common key wins overall without ever winning a partition.
+        for i in 0..5000i32 {
+            bytes.extend(format!("word-{i:04}").bytes());
+            offsets.push(bytes.len() as i32);
+            codes.extend([i, i]);
+        }
+        for (name, count) in [("common".to_owned(), 4), (format!("local-{p}"), 7)] {
+            codes.extend(std::iter::repeat_n(offsets.len() as i32 - 1, count));
+            bytes.extend(name.bytes());
+            offsets.push(bytes.len() as i32);
+        }
+        vector(&part, "0", Column::Ints(codes.into()));
+        vector(&part, "0.off", Column::Ints(offsets.into()));
+        vector(&part, "0.str", Column::Bytes(bytes.into()));
+    }
+    let mut db = Archive::open_with_memory_target(root, 1 << 20, 1 << 18).unwrap();
+    let result = db.query("SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n DESC, k LIMIT 6").unwrap();
+    assert_eq!(result.rows, vec![
+        vec![text("common"), N(12)], vec![text("local-0"), N(7)],
+        vec![text("local-1"), N(7)], vec![text("local-2"), N(7)],
+        vec![text("word-0000"), N(6)], vec![text("word-0001"), N(6)],
+    ]);
+    assert_eq!(db.cached_bytes(), 0);
+}
+
+#[test]
+fn small_memory_text_groups_check_exact_bytes_weights_ties_and_empty_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 pages\n16387 16387 16387 16387\nlink text\n").unwrap();
+    for p in 0..4 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        // Local IDs are unsorted, include a duplicate, and contain an
+        // unused spelling. Different paths can share a normalized host.
+        let names = [
+            "", "http://a/path", "https://www.a/é", "http://b/m", "http://b/m",
+            "http://c/", "http://a/\n", "猫", "unused",
+        ];
+        let mut ends = vec![0];
+        for s in names { ends.push(ends.last().unwrap() + s.len() as i32); }
+        let ids: Vec<u8> = (0..16387).map(|i| ((i + p) % 8) as u8).collect();
+        vector(&path, "0", Column::Bytes(ids.into()));
+        vector(&path, "0.off", Column::Ints(ends.into()));
+        vector(&path, "0.str", Column::Bytes(names.concat().into_bytes().into()));
+    }
+    assert!(Archive::open_with_memory_target(root, 32, 0).is_err());
+    let queries = [
+        "SELECT link, COUNT(*) AS n FROM pages GROUP BY link ORDER BY n DESC LIMIT 2",
+        "SELECT 1, link, COUNT(*) AS n FROM pages GROUP BY 1, link ORDER BY n DESC LIMIT 3 OFFSET 1",
+        "SELECT link, COUNT(*) AS n FROM pages WHERE link <> '' GROUP BY link ORDER BY n DESC, link LIMIT 6",
+        "SELECT url_host(link) AS h, COUNT(*) AS n, MIN(link), MAX(link), SUM(octet_length(link)), AVG(octet_length(link)) FROM pages WHERE link <> '' GROUP BY h HAVING COUNT(*) > 9000 ORDER BY n DESC",
+        "SELECT url_host(link) AS h, COUNT(*) AS n FROM pages GROUP BY h HAVING COUNT(*) >= 8000 ORDER BY h",
+        "SELECT url_host(link) AS h, COUNT(*) FROM pages GROUP BY h HAVING COUNT(*) = 8192 ORDER BY h",
+        "SELECT link, COUNT(*) AS n FROM pages GROUP BY link ORDER BY n DESC LIMIT 20",
+        "SELECT link, COUNT(*) AS n FROM pages GROUP BY link ORDER BY n LIMIT 3",
+        "SELECT link, COUNT(*) AS n FROM pages GROUP BY link HAVING COUNT(*) > 70000 ORDER BY n DESC LIMIT 3",
+    ];
+    let mut control = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| control.query(q).unwrap()).collect();
+    assert_eq!(expected[0].rows[0][0], text("http://b/m"));
+    assert_eq!(expected[3].rows.len(), 2);
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        for budget in [0, 4096, 1 << 26] {
+            let mut db = Archive::open_with_memory_target(root, budget, 1024).unwrap();
+            for (q, want) in queries.iter().zip(&expected) {
+                assert_eq!(&db.query(q).unwrap(), want, "{q}");
+                assert!(db.cached_bytes() <= budget.min(512));
+            }
+            db.clear();
+            assert_eq!(db.cached_bytes(), 0);
+        }
+    }
+}
+
+#[test]
 fn adjacent_host_keys_keep_exact_extrema_across_disjoint_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
