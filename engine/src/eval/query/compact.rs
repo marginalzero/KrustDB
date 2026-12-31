@@ -276,10 +276,13 @@ fn equal_sum<const BIASED: bool>(keys: &[u8], values: &[u8], target: u8) -> (i64
     for (xs, ys) in keys.chunks(65_536).zip(values.chunks(65_536)) {
         // At most 65,536 * 255 per block, even when all keys match.
         if BIASED {
-            let sum: i32 = xs.iter().zip(ys).map(|(&k, &v)| {
-                if k == target && v != 0 { i32::from(v) - 128 } else { 0 }
+            // Mask first so nonmatches and nulls both become encoded
+            // zero. Widen unsigned bytes and subtract the bias once.
+            let sum: u32 = xs.iter().zip(ys).map(|(&k, &v)| {
+                let raw = v & 0u8.wrapping_sub(u8::from(k == target));
+                u32::from(raw | (u8::from(raw == 0) << 7))
             }).sum();
-            total = total.wrapping_add(i64::from(sum));
+            total = total.wrapping_add(i64::from(sum) - 128 * xs.len() as i64);
             continue;
         }
         let sum: u32 = xs.iter().zip(ys)
@@ -332,6 +335,12 @@ mod tests {
             assert_eq!(packed_equal_sum(&keys, &values, 0, false), (0, false));
             assert_eq!(packed_equal_sum(&keys, &values, 255, false), (0, n != 0));
             assert_eq!(packed_equal_sum(&keys, &keys, 255, false), (n as i64 * 255, n != 0));
+            assert_eq!(packed_equal_sum(&keys, &values, 255, true), (0, n != 0));
+            let ids: Vec<_> = (0..n).map(|i| (i % 7) as u8).collect();
+            let payload: Vec<_> = (0..n).map(|i| i as u8).collect();
+            let want = (0..n).filter(|&i| ids[i] == 0 && payload[i] != 0)
+                .map(|i| i64::from(payload[i]) - 128).sum();
+            assert_eq!(packed_equal_sum(&ids, &payload, 0, true), (want, n != 0));
         }
     }
 
