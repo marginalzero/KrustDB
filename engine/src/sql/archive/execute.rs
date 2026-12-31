@@ -71,6 +71,17 @@ impl Page {
     }
 }
 
+// An empty ELSE branch and an actual empty string are the same key.
+// When the source dictionary has no empty value, one extra ID suffices.
+#[inline]
+fn conditional_id(ids: &Codes, checks: &[(usize, i64)], batch: &Batch, row: Row) -> u32 {
+    if checks.iter().all(|&(c, v)| batch.page(c).values.get(row.offset()) == v) {
+        ids.ids[row.part()][row.offset()]
+    } else {
+        ids.empty.unwrap_or(ids.len as u32)
+    }
+}
+
 impl Scalar {
     #[inline]
     fn at<'a>(&self, parts: &'a [Batch], row: Row) -> Cell<'a> {
@@ -79,6 +90,10 @@ impl Scalar {
         let num = |c| part.page(c).values.get(i);
         match self {
             Self::Code(c, _) => Cell::Number(i128::from(part.codes[*c].as_ref().unwrap().ids[row.part()][i])),
+            Self::ConditionalCode { checks, col: c, .. } => {
+                let ids = part.codes[*c].as_ref().unwrap();
+                Cell::Number(i128::from(conditional_id(ids, checks, part, row)))
+            }
             Self::Literal(v) => Cell::Number(i128::from(*v)),
             Self::Number(c, delta) => Cell::Number(i128::from(num(*c)) + i128::from(*delta)),
             Self::Text(c) => Cell::Text(part.page(*c).string(i)),
@@ -422,17 +437,17 @@ fn prepare(store: &mut Archive, plan: &Plan, batches: &mut [Batch], mut live: Ve
     // Codes are logical inputs for grouping, but their physical data has
     // already been loaded. Do not hide them from repeated_input below.
     for expr in &plan.keys {
-        if !matches!(expr, Scalar::Code(..)) { expr.inputs(&mut key_inputs); }
+        expr.physical_inputs(&mut key_inputs);
     }
     let mut measure_inputs = Vec::new();
     for (i, f) in plan.fields.iter().enumerate() {
         if (plan.aggregate || plan.order.iter().any(|&(index, _)| index == i))
-            && let Some(x) = f.input() && !matches!(x, Scalar::Code(..))
+            && let Some(x) = f.input()
         {
             if plan.aggregate && !matches!(f, Field::Key(_)) {
-                x.inputs(&mut measure_inputs);
+                x.physical_inputs(&mut measure_inputs);
             } else {
-                x.inputs(&mut key_inputs);
+                x.physical_inputs(&mut key_inputs);
             }
         }
     }
@@ -752,7 +767,7 @@ impl<'a> Packed<'a> {
         for key in keys {
             let (piece, width) = if let Scalar::Minute(c) = key {
                 (Piece::Minute(*c), 6)
-            } else if let Scalar::Conditional(tests, c) = key {
+            } else if let Scalar::Conditional(tests, c) | Scalar::ConditionalCode { checks: tests, col: c, .. } = key {
                 let ids = batches[0].codes[*c].as_deref()?;
                 (Piece::Conditional(ids, tests), ids.len.max(1).ilog2() + 1)
             } else {
@@ -780,12 +795,7 @@ impl<'a> Packed<'a> {
             let v = match piece {
                 Piece::Code(ids) => ids.ids[row.part()][row.offset()] as u64,
                 Piece::Raw(c, lo) => batches[row.part()].page(*c).values.get(row.offset()).abs_diff(*lo),
-                Piece::Conditional(ids, tests) => {
-                    let part = &batches[row.part()];
-                    let ok = tests.iter().all(|&(c, v)| part.page(c).values.get(row.offset()) == v);
-                    if ok { ids.ids[row.part()][row.offset()] as u64 }
-                    else { ids.empty.unwrap_or(ids.len as u32) as u64 }
-                }
+                Piece::Conditional(ids, tests) => u64::from(conditional_id(ids, tests, &batches[row.part()], row)),
                 Piece::Minute(c) => batches[row.part()].page(*c).values.get(row.offset())
                     .div_euclid(60).rem_euclid(60) as u64,
             };
@@ -1224,7 +1234,7 @@ fn output_groups(store: &mut Archive, plan: &Plan, winners: Vec<Vec<Winner<'_>>>
     rows.sort_unstable_by(cmp);
     let mut projected = Vec::new();
     let mut fields: Vec<_> = plan.fields[..plan.metadata.len()].iter().filter_map(|f| match f {
-        Field::Key(Scalar::Code(c, _)) => Some(*c), _ => None,
+        Field::Key(Scalar::Code(c, _) | Scalar::ConditionalCode { col: c, .. }) => Some(*c), _ => None,
     }).collect();
     if !fields.is_empty() && rows.len().saturating_sub(skip) > 32 {
         fields.sort_unstable();
@@ -1237,18 +1247,24 @@ fn output_groups(store: &mut Archive, plan: &Plan, winners: Vec<Vec<Winner<'_>>>
     }
     rows.into_iter().skip(skip).map(|r| {
         r.values.into_iter().zip(&plan.fields).take(plan.metadata.len()).map(|(v, f)| {
-            if let Field::Key(Scalar::Code(c, delta)) = f {
-                if projected.is_empty() {
-                    return match store.gather(r.row, *c)? {
-                        SqlValue::BigInt(v) => v.checked_add(*delta).map(SqlValue::BigInt).ok_or("BIGINT overflow".into()),
-                        value => Ok(value),
-                    };
+            let (c, delta) = match f {
+                Field::Key(Scalar::Code(c, delta)) => (*c, *delta),
+                Field::Key(Scalar::ConditionalCode { col, empty, .. }) => {
+                    if matches!(v, Metric::Cell(Cell::Number(id)) if id == i128::from(*empty)) {
+                        return Ok(SqlValue::Varchar(String::new()));
+                    }
+                    (*col, 0)
                 }
-                let x = if store.columns[*c].1 { Scalar::Text(*c) } else { Scalar::Number(*c, *delta) };
-                x.at(&projected, r.row).output()
-            } else {
-                v.output(f)
+                _ => return v.output(f),
+            };
+            if projected.is_empty() {
+                return match store.gather(r.row, c)? {
+                    SqlValue::BigInt(v) => v.checked_add(delta).map(SqlValue::BigInt).ok_or("BIGINT overflow".into()),
+                    value => Ok(value),
+                };
             }
+            let x = if store.columns[c].1 { Scalar::Text(c) } else { Scalar::Number(c, delta) };
+            x.at(&projected, r.row).output()
         }).collect()
     }).collect()
 }

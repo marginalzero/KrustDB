@@ -139,8 +139,22 @@ impl Codes {
 }
 
 impl Archive {
+    // A pruned query may have read only some physical frames. Retain
+    // those immutable inputs under the same budget as complete columns.
+    // Replacement must retire the previous charge exactly once.
+    pub(super) fn cache_codes(&mut self, col: usize, codes: &Arc<Codes>) {
+        let bytes = codes.size();
+        if bytes > self.capacity { return; }
+        if let Some((old, _)) = self.codes.remove(&col) { self.used -= old.size(); }
+        if self.reserve(bytes) {
+            self.codes.insert(col, (codes.clone(), self.tick));
+        }
+    }
+
     pub(super) fn encode(&mut self, batches: &mut [Batch], col: usize, dense: bool) {
-        let codes = if let Some((codes, age)) = self.codes.get_mut(&col) {
+        let codes = if let Some((codes, age)) = self.codes.get_mut(&col)
+            && codes.ids.iter().all(|page| !page.is_empty())
+        {
             *age = self.tick;
             Arc::clone(codes)
         } else {
@@ -154,9 +168,7 @@ impl Archive {
                 ids
             };
             let codes = Arc::new(codes);
-            if self.reserve(codes.size()) {
-                self.codes.insert(col, (codes.clone(), self.tick));
-            }
+            self.cache_codes(col, &codes);
             codes
         };
         for b in batches { b.codes[col] = Some(codes.clone()); }

@@ -170,7 +170,6 @@ impl Archive {
             }
         }
         if !needed.iter().any(|&v| v) { return Ok(()); }
-        let complete = needed.iter().all(|&v| v);
         let mut use_ids = vec![false; self.columns.len()];
         for (c, t) in &plan.filters {
             if matches!(t, Test::Text(s, _) if s.is_empty()) { use_ids[*c] = true; }
@@ -178,18 +177,23 @@ impl Archive {
         for x in plan.keys.iter().chain(plan.fields.iter().filter_map(|f| match f {
             Field::Distinct(k) => Some(k), _ => None,
         })) {
-            if let Scalar::Number(c, _) | Scalar::Text(c) = x { use_ids[*c] = true; }
+            if let Scalar::Number(c, _) | Scalar::Text(c) | Scalar::Conditional(_, c) = x { use_ids[*c] = true; }
         }
         let mut raw = Vec::new();
         for (i, f) in plan.fields.iter().enumerate() {
             match f {
-                Field::Key(Scalar::Number(..) | Scalar::Text(_)) if !plan.order.iter().any(|&(j, _)| i == j) => {}
+                Field::Key(Scalar::Number(..) | Scalar::Text(_) | Scalar::Conditional(..))
+                    if !plan.order.iter().any(|&(j, _)| i == j) => {}
                 Field::Distinct(Scalar::Number(..) | Scalar::Text(_)) => {}
                 _ => if let Some(x) = f.input() { x.inputs(&mut raw); },
             }
         }
         for key in &plan.keys {
-            if !matches!(key, Scalar::Text(_) | Scalar::Number(..)) { key.inputs(&mut raw); }
+            match key {
+                Scalar::Text(_) | Scalar::Number(..) => {}
+                Scalar::Conditional(checks, _) => raw.extend(checks.iter().map(|p| p.0)),
+                _ => key.inputs(&mut raw),
+            }
         }
         for c in raw { use_ids[c] = false; }
         for (c, t) in &plan.filters {
@@ -199,15 +203,17 @@ impl Archive {
         for (c, &enabled) in use_ids.iter().enumerate() {
             if !enabled { continue; }
             self.tick = self.tick.wrapping_add(1);
-            let codes = if let Some((codes, age)) = self.codes.get_mut(&c) {
+            // Every source partition is nonempty. A vacant frame marks
+            // a partition skipped by an earlier range predicate.
+            let codes = if let Some((codes, age)) = self.codes.get_mut(&c)
+                && needed.iter().zip(&codes.ids).all(|(&want, page)| !want || !page.is_empty())
+            {
                 *age = self.tick;
                 codes.clone()
             } else {
                 let path = self.root.join("scan").join(c.to_string());
                 let codes = Arc::new(Codes::read(&path, c, &self.rows, &needed).map_err(|e| format!("{}: {e}", path.display()))?);
-                if complete && self.reserve(codes.size()) {
-                    self.codes.insert(c, (codes.clone(), self.tick));
-                }
+                self.cache_codes(c, &codes);
                 codes
             };
             for b in batches.iter_mut() { b.codes[c] = Some(codes.clone()); }
@@ -218,6 +224,11 @@ impl Archive {
             match *x {
                 Scalar::Number(c, delta) if use_ids[c] => *x = Scalar::Code(c, delta),
                 Scalar::Text(c) if use_ids[c] => *x = Scalar::Code(c, 0),
+                Scalar::Conditional(ref mut checks, c) if use_ids[c] => {
+                    let ids = batches[0].codes[c].as_ref().unwrap();
+                    let empty = ids.empty.unwrap_or(ids.len as u32);
+                    *x = Scalar::ConditionalCode { checks: std::mem::take(checks), col: c, empty };
+                }
                 _ => {}
             }
         }

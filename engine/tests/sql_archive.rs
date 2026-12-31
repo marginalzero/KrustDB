@@ -248,6 +248,12 @@ fn indexed_group_keys_are_only_decoded_after_ranking() {
         "SELECT id, count(distinct label) FROM sales GROUP BY id ORDER BY 2 DESC",
         "SELECT label, count(*) FROM sales GROUP BY label ORDER BY label DESC",
         "SELECT label, count(*) FROM sales GROUP BY label ORDER BY 2 DESC, label LIMIT 1 OFFSET 1",
+        "SELECT CASE WHEN id = 3 THEN label ELSE '' END AS k, COUNT(*) FROM sales GROUP BY k ORDER BY 2 DESC",
+        "SELECT CASE WHEN id = 3 THEN label ELSE '' END AS k, COUNT(*) FROM sales GROUP BY k ORDER BY k",
+        "SELECT id, CASE WHEN qty = 5 AND id = 2 THEN label ELSE '' END AS k, COUNT(*) FROM sales GROUP BY id,k ORDER BY 3 DESC LIMIT 3 OFFSET 1",
+        "SELECT CASE WHEN id = 1 THEN label ELSE '' END AS k, COUNT(*), MIN(label) FROM sales GROUP BY k ORDER BY 2 DESC",
+        "SELECT CASE WHEN id = 1 THEN label ELSE '' END AS k, COUNT(*) FROM sales WHERE ts < 0 GROUP BY k",
+        "SELECT CASE WHEN id = 1 THEN label ELSE '' END AS k, COUNT(*) FROM sales WHERE ts > 3601 GROUP BY k",
         "SELECT count(*), sum(octet_length(label)), avg(octet_length(label)) FROM sales WHERE label <> ''",
         "SELECT min(label), max(label), sum(octet_length(label)) FROM sales",
         "SELECT id, avg(octet_length(label)) FROM sales GROUP BY id ORDER BY 1",
@@ -269,6 +275,59 @@ fn indexed_group_keys_are_only_decoded_after_ranking() {
         db.clear();
         assert_eq!(db.cached_bytes(), 0);
     }
+}
+
+#[test]
+fn conditional_keys_synthesize_empty_and_decode_long_pages_after_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 names\n96\nflag long\nlabel text\n").unwrap();
+    let p = root.join("0");
+    fs::create_dir(&p).unwrap();
+    let vals: Vec<_> = (0..96).map(|i| format!("n{i:02}")).collect();
+    vector(&p, "0", Column::Bytes((0..96).map(|i| u8::from(i % 4 != 0)).collect::<Vec<_>>().into()));
+    vector(&p, "1", Column::Bytes((0..96u8).collect::<Vec<_>>().into()));
+    vector(&p, "1.off", Column::Ints((0..=96).map(|i| 3 * i).collect::<Vec<_>>().into()));
+    vector(&p, "1.str", Column::Bytes(vals.concat().into_bytes().into()));
+    let queries = [
+        "SELECT CASE WHEN flag=1 THEN label ELSE '' END AS k, COUNT(*) FROM names GROUP BY k ORDER BY 2 DESC LIMIT 50 OFFSET 2",
+        "SELECT CASE WHEN flag=1 THEN label ELSE '' END AS k, COUNT(*) FROM names GROUP BY k ORDER BY 2 DESC LIMIT 5",
+        "SELECT CASE WHEN flag=1 THEN label ELSE '' END AS k, COUNT(*) FROM names GROUP BY k ORDER BY k DESC LIMIT 10",
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| plain.query(q).unwrap()).collect();
+    assert_eq!(expected[1].rows[0], vec![text(""), N(24)]);
+    Archive::build_index(root).unwrap();
+    for budget in [0, 2048, 65536] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for (q, result) in queries.iter().zip(&expected) {
+            assert_eq!(&db.query(q).unwrap(), result);
+            assert!(db.cached_bytes() <= budget);
+        }
+    }
+}
+
+#[test]
+fn pruned_codes_only_cover_loaded_partitions_and_case_can_skip_text() {
+    let dir = fixture();
+    let root = dir.path();
+    Archive::build_index(root).unwrap();
+    let mut db = Archive::open(root, 4096).unwrap();
+    let first = "SELECT COUNT(DISTINCT label) FROM sales WHERE ts < 0";
+    let second = "SELECT COUNT(DISTINCT label) FROM sales WHERE ts > 3601";
+    let all = "SELECT COUNT(DISTINCT label) FROM sales";
+    for (sql, count) in [(first, 1), (first, 1), (second, 2), (all, 3), (first, 1), (all, 3)] {
+        assert_eq!(db.query(sql).unwrap().rows, vec![vec![N(count)]]);
+        assert!(db.cached_bytes() <= 4096);
+    }
+    db.clear();
+    // Empty ELSE branches need no text payload. Selecting any nonempty
+    // spelling or ordering by its value must still read the dictionary.
+    fs::remove_file(root.join("0/1.str")).unwrap();
+    let q = "SELECT CASE WHEN id=2 THEN label ELSE '' END AS k, COUNT(*) AS n FROM sales GROUP BY k";
+    assert_eq!(db.query(&format!("{q} ORDER BY n DESC LIMIT 1")).unwrap().rows, vec![vec![text(""), N(7)]]);
+    assert!(db.query(&format!("{q} ORDER BY n DESC LIMIT 2")).is_err());
+    assert!(db.query(&format!("{q} ORDER BY k LIMIT 1")).is_err());
 }
 
 #[test]

@@ -7,6 +7,7 @@ use crate::sql::{SqlField, SqlType, ast::*, parser};
 pub(super) enum Scalar {
     // Internal equality key. Never used for sorting by value or emitted directly.
     Code(usize, i64),
+    ConditionalCode { checks: Vec<(usize, i64)>, col: usize, empty: u32 },
     Number(usize, i64),
     Literal(i64),
     Text(usize),
@@ -27,10 +28,20 @@ impl Scalar {
             Self::Literal(_) => {}
             Self::Number(c, _) | Self::Code(c, _) | Self::Text(c) | Self::Length(c) | Self::Minute(c)
             | Self::TruncateMinute(c) | Self::Host(c) => out.push(*c),
-            Self::Conditional(conditions, c) => {
+            Self::Conditional(conditions, c) | Self::ConditionalCode { checks: conditions, col: c, .. } => {
                 out.extend(conditions.iter().map(|p| p.0));
                 out.push(*c);
             }
+        }
+    }
+
+    // Exclude encoded inputs that are already resident. A conditional
+    // key still evaluates its predicates against the physical columns.
+    pub(super) fn physical_inputs(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Code(..) => {}
+            Self::ConditionalCode { checks, .. } => out.extend(checks.iter().map(|p| p.0)),
+            _ => self.inputs(out),
         }
     }
 }
