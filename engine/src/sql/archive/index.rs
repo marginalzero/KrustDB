@@ -1,0 +1,380 @@
+//! Optional, query-independent equality indexes for immutable archives.
+//! The column's codes keep the original row order. They identify equal
+//! values exactly, but have no ordering meaning and contain no aggregates.
+
+use super::{Archive, Batch, Numbers, Result, BLOCK_ROWS, codes::Codes, plan::{Field, Plan, Scalar, Test}};
+use crate::{encoded::BlockCache, fs::{FileSystem, OpenMode, RealFs}, pool};
+use sha2::{Digest, Sha256};
+use std::{fs, io::{self, Write}, path::Path, sync::Arc};
+
+const MAGIC: &[u8] = b"KrustIndex1\n";
+pub(super) const IDS: u8 = 1;
+pub(super) const GRAMS: u8 = 2;
+pub(super) const BLOCKS: u8 = 4;
+
+pub(super) struct Index {
+    pub(super) columns: Vec<u8>,
+    pub(super) ranges: Vec<Vec<(i64, i64)>>,
+    pub(super) blocks: BlockCache,
+    pub(super) block_budget: usize,
+}
+
+impl Index {
+    pub(super) fn open(root: &Path, manifest: &str, n: usize, parts: usize, budget: usize) -> Result<Option<Self>> {
+        let data = match fs::read(root.join("scan/index")) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let body = data.strip_prefix(MAGIC).ok_or("invalid scan index version")?;
+        let size = n + n * parts * 16;
+        if body.len() != size + 32 || Sha256::new().chain_update(manifest).chain_update(&body[..size])
+            .finalize().as_slice() != &body[size..]
+        {
+            return Err("scan index does not match archive".into());
+        }
+        let columns = body[..n].to_vec();
+        let ranges = body[n..size].chunks_exact(parts * 16).map(|column| {
+            column.as_chunks::<16>().0.iter().map(|r| (
+                i64::from_le_bytes(r[..8].try_into().unwrap()),
+                i64::from_le_bytes(r[8..].try_into().unwrap()),
+            )).collect()
+        }).collect();
+        let block_budget = (budget / 5).min(256 << 20);
+        Ok(Some(Self { columns, ranges, block_budget, blocks: BlockCache::new(block_budget) }))
+    }
+}
+
+// Zero padding preserves weak byte ordering. A prefix tie is inconclusive.
+pub(super) fn text_prefix(s: &[u8]) -> i64 {
+    let mut bytes = [0; 8];
+    let n = s.len().min(8);
+    bytes[..n].copy_from_slice(&s[..n]);
+    i64::from_be_bytes(bytes) ^ i64::MIN
+}
+
+impl Archive {
+    /// Build optional indexes before serving an immutable archive. Each
+    /// column is processed independently. Do not modify or replace individual
+    /// files in an archive. Reimport the directory to change its contents.
+    pub fn build_index(root: &Path) -> Result<()> {
+        let mut store = Self::open(root, 0)?;
+        let dest = root.join("scan");
+        if dest.try_exists().map_err(|e| e.to_string())? {
+            return Err("archive already has a scan directory".into());
+        }
+        // Only publish the directory after every index has been written.
+        let stage = root.join(".scan-building");
+        fs::create_dir(&stage).map_err(|e| e.to_string())?;
+        let result = store.write_index(&stage)
+            .and_then(|()| fs::rename(&stage, &dest).map_err(|e| e.to_string()));
+        if result.is_err() { let _ = fs::remove_dir_all(&stage); }
+        result
+    }
+
+    fn write_index(&mut self, stage: &Path) -> Result<()> {
+        let mut entries = vec![0u8; self.columns.len()];
+        let mut ranges = Vec::new();
+        let parts: Vec<_> = (0..self.rows.len()).collect();
+        for (c, entry) in entries.iter_mut().enumerate() {
+            let mut batches = self.batches();
+            let text = self.columns[c].1;
+            self.fetch(&mut batches, &[c], &parts)?;
+            for (lo, hi) in pool::collect_parallel(parts.len(), |i| {
+                let page = batches[i].page(c);
+                if let Some(bounds) = page.bounds { return bounds; }
+                // The text path uses these bounds with a nonempty filter.
+                // Unused dictionary entries can only widen the range.
+                let dict = page.text.as_ref().unwrap();
+                (0..dict.len()).map(|id| dict.get(id)).filter(|s| !s.is_empty())
+                    .map(text_prefix).fold((i64::MAX, i64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
+            }) {
+                ranges.extend_from_slice(&lo.to_le_bytes());
+                ranges.extend_from_slice(&hi.to_le_bytes());
+            }
+            if !text {
+                // Avoid a second copy of narrow measures and nearly unique
+                // keys. This sample only controls the choice of indexes.
+                let mut samples = vec![0, parts.len() / 2, parts.len() - 1];
+                samples.dedup();
+                if samples.iter().all(|&p| matches!(batches[p].page(c).values, Numbers::Byte(_) | Numbers::Short(_))) {
+                    continue;
+                }
+                if self.rows.iter().sum::<usize>() > 128 * BLOCK_ROWS {
+                    let mut bytes = Vec::new();
+                    for batch in &batches {
+                        let page = batch.page(c);
+                        let bounds = if page.blocks.is_empty() { page.bounds.as_slice() } else { &page.blocks };
+                        for &(lo, hi) in bounds {
+                            bytes.extend_from_slice(&lo.to_le_bytes());
+                            bytes.extend_from_slice(&hi.to_le_bytes());
+                        }
+                    }
+                    let frame = compress(&bytes).map_err(|e| e.to_string())?;
+                    write_frames(&stage.join(format!("{c}.bounds")), b"LOW1", c, BLOCK_ROWS as u32,
+                        (bytes.len() / 16) as u32, vec![frame]).map_err(|e| e.to_string())?;
+                    *entry |= BLOCKS;
+                }
+                let mut sample = crate::fast_hash::FlatGroupTable::with_capacity(32_768);
+                let mut n = 0;
+                let mut distinct = 0;
+                for p in samples {
+                    let page = batches[p].page(c);
+                    for i in 0..batches[p].len.min(32_768) {
+                        n += 1;
+                        distinct += usize::from(sample.insert_or_get(page.values.get(i) as u64).1);
+                    }
+                }
+                if distinct * 2 > n || (n >= 32_768 && distinct * 4 > n) { continue; }
+            }
+            if text && super::grams::build(stage, c, &batches).map_err(|e| e.to_string())? {
+                *entry |= GRAMS;
+            }
+            let codes = if text {
+                Codes::strings(&batches, c)
+            } else {
+                let Some(codes) = Codes::integers(&batches, c) else { continue; };
+                codes
+            };
+            drop(batches);
+            let path = stage.join(c.to_string());
+            let size = codes.save(&path, c).map_err(|e| e.to_string())?;
+            // Incompressible numeric IDs would nearly duplicate the source.
+            if !text && size > self.rows.iter().sum::<usize>().max(4096) {
+                fs::remove_file(path).map_err(|e| e.to_string())?;
+            } else {
+                *entry |= IDS;
+            }
+        }
+        entries.extend_from_slice(&ranges);
+        let manifest = fs::read(self.root.join("columns")).map_err(|e| e.to_string())?;
+        let digest = Sha256::new().chain_update(manifest).chain_update(&entries).finalize();
+        let mut f = fs::File::create_new(stage.join("index")).map_err(|e| e.to_string())?;
+        f.write_all(MAGIC).and_then(|_| f.write_all(&entries))
+            .and_then(|_| f.write_all(&digest)).and_then(|_| f.sync_all()).map_err(|e| e.to_string())
+    }
+
+    /// Only replace expressions whose semantics depend on equality. The
+    /// planner has already bound names, SQL types and output metadata.
+    pub(super) fn indexed_keys(&mut self, plan: &mut Plan, batches: &mut [Batch]) -> Result<()> {
+        let Some(index) = &self.index else { return Ok(()); };
+        if !plan.aggregate { return Ok(()); }
+        // Use precisely the same pruning proof as the predicate pass. Do
+        // not open a large equality stream for a pruned date or tenant.
+        let mut needed = vec![true; self.rows.len()];
+        for (c, t) in &plan.filters {
+            if !self.columns[*c].1 {
+                for (keep, &bounds) in needed.iter_mut().zip(&index.ranges[*c]) {
+                    *keep &= super::execute::range_test(bounds, t) != Some(false);
+                }
+            }
+        }
+        if !needed.iter().any(|&v| v) { return Ok(()); }
+        let complete = needed.iter().all(|&v| v);
+        let mut use_ids = vec![false; self.columns.len()];
+        for (c, t) in &plan.filters {
+            if matches!(t, Test::Text(s, _) if s.is_empty()) { use_ids[*c] = true; }
+        }
+        for x in plan.keys.iter().chain(plan.fields.iter().filter_map(|f| match f {
+            Field::Distinct(k) => Some(k), _ => None,
+        })) {
+            if let Scalar::Number(c, _) | Scalar::Text(c) = x { use_ids[*c] = true; }
+        }
+        let mut raw = Vec::new();
+        for (i, f) in plan.fields.iter().enumerate() {
+            match f {
+                Field::Key(Scalar::Number(..) | Scalar::Text(_)) if !plan.order.iter().any(|&(j, _)| i == j) => {}
+                Field::Distinct(Scalar::Number(..) | Scalar::Text(_)) => {}
+                _ => if let Some(x) = f.input() { x.inputs(&mut raw); },
+            }
+        }
+        for key in &plan.keys {
+            if !matches!(key, Scalar::Text(_) | Scalar::Number(..)) { key.inputs(&mut raw); }
+        }
+        for c in raw { use_ids[c] = false; }
+        for (c, t) in &plan.filters {
+            if !matches!(t, Test::Text(s, _) if s.is_empty()) { use_ids[*c] = false; }
+        }
+        for (c, enabled) in use_ids.iter_mut().enumerate() { *enabled &= index.columns[c] & IDS != 0; }
+        for (c, &enabled) in use_ids.iter().enumerate() {
+            if !enabled { continue; }
+            self.tick = self.tick.wrapping_add(1);
+            let codes = if let Some((codes, age)) = self.codes.get_mut(&c) {
+                *age = self.tick;
+                codes.clone()
+            } else {
+                let path = self.root.join("scan").join(c.to_string());
+                let codes = Arc::new(Codes::read(&path, c, &self.rows, &needed).map_err(|e| format!("{}: {e}", path.display()))?);
+                if complete && self.reserve(codes.size()) {
+                    self.codes.insert(c, (codes.clone(), self.tick));
+                }
+                codes
+            };
+            for b in batches.iter_mut() { b.codes[c] = Some(codes.clone()); }
+        }
+        for x in plan.keys.iter_mut().chain(plan.fields.iter_mut().filter_map(|f| match f {
+            Field::Key(x) | Field::Distinct(x) => Some(x), _ => None,
+        })) {
+            match *x {
+                Scalar::Number(c, delta) if use_ids[c] => *x = Scalar::Code(c, delta),
+                Scalar::Text(c) if use_ids[c] => *x = Scalar::Code(c, 0),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid scan index") }
+
+pub(super) fn compress(raw: &[u8]) -> io::Result<Vec<u8>> {
+    let mut codec = zstd::bulk::Compressor::new(1)?;
+    codec.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))?;
+    codec.compress(raw)
+}
+
+// A small checked directory followed by individually checksummed frames.
+// Column IDs, frame types, offsets and sizes never come from a SQL string.
+pub(super) fn write_frames(path: &Path, tag: &[u8; 4], col: usize, a: u32, b: u32, frames: Vec<Vec<u8>>) -> io::Result<usize> {
+    let mut header = tag.to_vec();
+    for v in [col as u32, a, b] { header.extend_from_slice(&v.to_le_bytes()); }
+    for frame in &frames {
+        let len = u32::try_from(frame.len()).map_err(|_| invalid())?;
+        header.extend_from_slice(&len.to_le_bytes());
+    }
+    let mut f = fs::File::create_new(path)?;
+    f.write_all(&header)?;
+    f.write_all(&Sha256::digest(&header))?;
+    let mut size = header.len() + 32;
+    for frame in frames {
+        size += frame.len();
+        f.write_all(&frame)?;
+    }
+    f.sync_all()?;
+    Ok(size)
+}
+
+pub(super) fn frames<'a>(file: &'a [u8], tag: &[u8; 4], col: usize, n: usize) -> io::Result<(u32, u32, Vec<&'a [u8]>)> {
+    let size = 16 + 4 * n;
+    if file.len() < size + 32 || &file[..4] != tag
+        || Sha256::digest(&file[..size]).as_slice() != &file[size..size + 32]
+    {
+        return Err(invalid());
+    }
+    let word = |start| u32::from_le_bytes(file[start..start + 4].try_into().unwrap());
+    if word(4) as usize != col { return Err(invalid()); }
+    let mut tail = &file[size + 32..];
+    let mut frames = Vec::with_capacity(n);
+    for i in 0..n {
+        let (frame, rest) = tail.split_at_checked(word(16 + 4 * i) as usize).ok_or_else(invalid)?;
+        frames.push(frame);
+        tail = rest;
+    }
+    if !tail.is_empty() { return Err(invalid()); }
+    Ok((word(8), word(12), frames))
+}
+
+fn read_exact_at(fs: &mut RealFs, fd: crate::fs::Fd, mut offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
+    while !dst.is_empty() {
+        let n = fs.read_at(fd, offset, dst)?;
+        if n == 0 { return Err(invalid()); }
+        offset += n as u64;
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
+/// Read only the verified directory header and selected frames via positional
+/// I/O. Avoids loading unneeded frames on platforms without lazy `mmap`.
+pub(super) fn read_selected_frames(path: &Path, tag: &[u8; 4], col: usize, n: usize, wanted: &[usize]) -> io::Result<(u32, u32, Vec<Vec<u8>>)> {
+    let size = 16 + 4 * n;
+    let mut fs = RealFs::new();
+    let fd = fs.open(path, OpenMode::Read)?;
+    let result = (|| -> io::Result<(u32, u32, Vec<Vec<u8>>)> {
+        let total_len = fs.file_len(fd)?;
+        let header_end = (size + 32) as u64;
+        if total_len < header_end { return Err(invalid()); }
+        let mut header = vec![0u8; size + 32];
+        read_exact_at(&mut fs, fd, 0, &mut header)?;
+        if &header[..4] != tag || Sha256::digest(&header[..size]).as_slice() != &header[size..size + 32] {
+            return Err(invalid());
+        }
+        let word = |start| u32::from_le_bytes(header[start..start + 4].try_into().unwrap());
+        if word(4) as usize != col { return Err(invalid()); }
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut pos = header_end;
+        offsets.push(pos);
+        for i in 0..n {
+            pos = pos.checked_add(u64::from(word(16 + 4 * i))).ok_or_else(invalid)?;
+            offsets.push(pos);
+        }
+        if pos != total_len { return Err(invalid()); }
+        let mut out = Vec::with_capacity(wanted.len());
+        for &i in wanted {
+            let start = offsets[i];
+            let len = (offsets[i + 1] - start) as usize;
+            let mut buf = vec![0u8; len];
+            read_exact_at(&mut fs, fd, start, &mut buf)?;
+            out.push(buf);
+        }
+        Ok((word(8), word(12), out))
+    })();
+    let close = fs.close(fd);
+    let out = result?;
+    close?;
+    Ok(out)
+}
+
+impl Codes {
+    fn save(&self, path: &Path, col: usize) -> io::Result<usize> {
+        let data = pool::collect_parallel(self.ids.len(), |i| {
+            let raw: Vec<u8> = self.ids[i].iter().flat_map(|v| v.to_le_bytes()).collect();
+            compress(&raw)
+        }).into_iter().collect::<io::Result<Vec<_>>>()?;
+        write_frames(path, b"IDS1", col, self.len as u32, self.empty.unwrap_or(u32::MAX), data)
+    }
+
+    fn read(path: &Path, col: usize, rows: &[usize], needed: &[bool]) -> io::Result<Self> {
+        let decode_frame = |frame: &[u8], count: usize, len: usize| -> io::Result<Vec<u32>> {
+            let mut ids = vec![0u32; count];
+            let n = std::mem::size_of_val(ids.as_slice());
+            // SAFETY: a u32 has no padding, every bit pattern is valid, and
+            // this exclusive byte slice only lives until the decode finishes.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(ids.as_mut_ptr().cast::<u8>(), n)
+            };
+            if zstd::bulk::decompress_to_buffer(frame, dst)? != dst.len() { return Err(invalid()); }
+            #[cfg(target_endian = "big")]
+            for id in &mut ids { *id = u32::from_le(*id); }
+            if ids.iter().copied().max().unwrap() as usize >= len { return Err(invalid()); }
+            Ok(ids)
+        };
+        if !needed.iter().all(|&v| v) {
+            let wanted: Vec<usize> = needed.iter().enumerate().filter_map(|(i, &k)| k.then_some(i)).collect();
+            let (len, code, raw_frames) = read_selected_frames(path, b"IDS1", col, rows.len(), &wanted)?;
+            let len = len as usize;
+            let empty = (code != u32::MAX).then_some(code);
+            if len == 0 || len > rows.iter().sum() || empty.is_some_and(|id| id as usize >= len) {
+                return Err(invalid());
+            }
+            let decoded = pool::collect_parallel(wanted.len(), |idx| {
+                decode_frame(&raw_frames[idx], rows[wanted[idx]], len)
+            }).into_iter().collect::<io::Result<Vec<_>>>()?;
+            let mut ids = vec![Vec::new(); rows.len()];
+            for (part, data) in wanted.into_iter().zip(decoded) { ids[part] = data; }
+            return Ok(Self { ids, len, empty });
+        }
+        let mut fs = RealFs::scan();
+        let file = fs.map(path)?;
+        let (len, code, frames) = frames(file.bytes(), b"IDS1", col, rows.len())?;
+        let len = len as usize;
+        let empty = (code != u32::MAX).then_some(code);
+        if len == 0 || len > rows.iter().sum() || empty.is_some_and(|id| id as usize >= len) {
+            return Err(invalid());
+        }
+        let ids = pool::collect_parallel(rows.len(), |i| {
+            decode_frame(frames[i], rows[i], len)
+        }).into_iter().collect::<io::Result<Vec<_>>>()?;
+        Ok(Self { ids, len, empty })
+    }
+}

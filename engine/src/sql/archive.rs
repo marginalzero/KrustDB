@@ -1,0 +1,310 @@
+//! Read-only scans over immutable, partitioned q vectors. Names are resolved
+//! against the manifest. No query text is treated as a file name or q code.
+mod codes;
+mod execute;
+mod grams;
+mod index;
+mod plan;
+mod simd;
+
+use crate::{Column, Items, Value, pool, storage};
+use super::SqlResult;
+use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::Arc};
+
+type Result<T> = std::result::Result<T, String>;
+
+/// An immutable local relation and its bounded decoded-page cache.
+/// Keep the directory unchanged for the lifetime of this handle.
+pub struct Archive {
+    root: PathBuf,
+    name: String,
+    columns: Vec<(String, bool)>,
+    rows: Vec<usize>,
+    index: Option<index::Index>,
+    pages: HashMap<(usize, usize), (Arc<Page>, u64)>,
+    codes: HashMap<usize, (Arc<codes::Codes>, u64)>,
+    tick: u64,
+    capacity: usize,
+    used: usize,
+}
+
+#[derive(Clone)]
+enum Numbers {
+    Byte(Items<u8>),
+    Short(Items<i16>),
+    Int(Items<i32>),
+    Long(Items<i64>),
+}
+
+impl Numbers {
+    #[inline]
+    fn get(&self, i: usize) -> i64 {
+        match self {
+            Self::Byte(xs) => i64::from(xs[i]),
+            Self::Short(xs) => i64::from(xs[i]),
+            Self::Int(xs) => i64::from(xs[i]),
+            Self::Long(xs) => xs[i],
+        }
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::Byte(xs) => xs.len(),
+            Self::Short(xs) => 2 * xs.len(),
+            Self::Int(xs) => 4 * xs.len(),
+            Self::Long(xs) => 8 * xs.len(),
+        }
+    }
+}
+
+struct Dictionary {
+    offsets: Items<i32>,
+    bytes: Option<Items<u8>>,
+}
+
+impl Dictionary {
+    #[inline]
+    fn get(&self, id: usize) -> &[u8] {
+        &self.bytes.as_ref().expect("projected text payload")[self.offsets[id] as usize..self.offsets[id + 1] as usize]
+    }
+
+    fn len(&self) -> usize { self.offsets.len() - 1 }
+}
+
+const BLOCK_ROWS: usize = 1024;
+
+struct Page {
+    values: Numbers,
+    text: Option<Dictionary>,
+    bounds: Option<(i64, i64)>,
+    blocks: Vec<(i64, i64)>,
+}
+
+impl Page {
+    fn size(&self) -> usize {
+        self.values.size() + self.blocks.capacity() * size_of::<(i64, i64)>()
+            + self.text.as_ref().map_or(0, |d| d.offsets.len() * 4 + d.bytes.as_ref().map_or(0, |v| v.len()))
+    }
+
+    fn load(path: &Path, rows: usize, text: bool, offsets_only: bool) -> Result<Self> {
+        let vector = |p: &Path| match storage::load_value_in(&mut crate::fs::RealFs::scan(), p).map_err(|e| format!("{}: {e}", p.display()))? {
+            Value::Vector(v) => Ok(v),
+            _ => Err(format!("{}: expected a vector", p.display())),
+        };
+        let values = match vector(path)? {
+            Column::Bytes(v) if v.len() == rows => Numbers::Byte(v),
+            Column::Shorts(v) if v.len() == rows => Numbers::Short(v),
+            Column::Ints(v) if v.len() == rows => Numbers::Int(v),
+            Column::Longs(v) if v.len() == rows => Numbers::Long(v),
+            _ => return Err(format!("{}: invalid physical column or row count", path.display())),
+        };
+        let text = if text {
+            let Column::Ints(offsets) = vector(&path.with_extension("off"))? else {
+                return Err("invalid dictionary offsets".into());
+            };
+            if offsets.len() < 2 || offsets.len() > rows + 1 || offsets[0] != 0 || !offsets.is_sorted()
+                || (0..rows).any(|i| values.get(i) as u64 >= (offsets.len() - 1) as u64)
+            {
+                return Err("inconsistent dictionary".into());
+            }
+            let bytes = if offsets_only {
+                None
+            } else {
+                let Column::Bytes(bytes) = vector(&path.with_extension("str"))? else {
+                    return Err("invalid dictionary bytes".into());
+                };
+                let utf8 = std::str::from_utf8(&bytes).map_err(|_| "invalid dictionary UTF-8")?;
+                if offsets.last().copied().unwrap() as usize != bytes.len()
+                    || !offsets.iter().all(|&i| utf8.is_char_boundary(i as usize))
+                {
+                    return Err("inconsistent dictionary".into());
+                }
+                Some(bytes)
+            };
+            Some(Dictionary { offsets, bytes })
+        } else {
+            None
+        };
+        let mut blocks = Vec::new();
+        let bounds = text.is_none().then(|| {
+            fn ranges<T>(xs: &[T], blocks: &mut Vec<(i64, i64)>, limits: impl Fn(&[T]) -> (i64, i64)) -> (i64, i64) {
+                if xs.len() <= BLOCK_ROWS { return limits(xs); }
+                blocks.extend(xs.chunks(BLOCK_ROWS).map(limits));
+                blocks.iter().copied().reduce(|(a, b), (x, y)| (a.min(x), b.max(y))).unwrap()
+            }
+            match &values {
+                Numbers::Byte(xs) => ranges(xs, &mut blocks, |s| { let (a, b) = simd::minmax_u8(s); (i64::from(a), i64::from(b)) }),
+                Numbers::Short(xs) => ranges(xs, &mut blocks, |s| { let (a, b) = simd::minmax_i16(s); (i64::from(a), i64::from(b)) }),
+                Numbers::Int(xs) => ranges(xs, &mut blocks, |s| { let (a, b) = simd::minmax_i32(s); (i64::from(a), i64::from(b)) }),
+                Numbers::Long(xs) => ranges(xs, &mut blocks, simd::minmax_i64),
+            }
+        });
+        Ok(Self { values, text, bounds, blocks })
+    }
+}
+
+fn identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl Archive {
+    /// Open an archive written in the KrustColumns1 layout. The budget
+    /// limits cached input payloads, not live query scratch or results.
+    pub fn open(root: &Path, cache_bytes: usize) -> Result<Self> {
+        let path = root.join("columns");
+        let manifest = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut lines = manifest.lines();
+        let name = lines.next().and_then(|l| l.strip_prefix("KrustColumns1 "))
+            .filter(|s| identifier(s)).ok_or("invalid column archive header")?.to_owned();
+        let rows = lines.next().ok_or("missing partition sizes")?.split_whitespace()
+            .map(|n| n.parse::<usize>().ok().filter(|n| (1..=1_000_000).contains(n)).ok_or("invalid partition size"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if rows.is_empty() || rows.len() > 4096 {
+            return Err("expected 1 to 4096 partitions".into());
+        }
+        let mut columns: Vec<(String, bool)> = Vec::new();
+        for line in lines {
+            let (field, kind) = line.split_once(' ').ok_or("missing field type")?;
+            if !identifier(field) || columns.iter().any(|(n, _)| n.eq_ignore_ascii_case(field)) {
+                return Err("invalid or duplicate column".into());
+            }
+            columns.push((field.to_owned(), match kind {
+                "long" => false,
+                "text" => true,
+                _ => return Err("invalid field type".into()),
+            }));
+        }
+        if columns.is_empty() || columns.len() > 4096 {
+            return Err("expected 1 to 4096 columns".into());
+        }
+        let index = index::Index::open(root, &manifest, columns.len(), rows.len(), cache_bytes)?;
+        let block_budget = index.as_ref().map_or(0, |i| i.block_budget);
+        Ok(Self {
+            root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
+            capacity: cache_bytes - block_budget, used: 0, tick: 0,
+        })
+    }
+
+    /// Execute a single read-only SQL statement on this relation.
+    pub fn query(&mut self, source: &str) -> Result<SqlResult> {
+        let mut plan = plan::Plan::bind(self, source)?;
+        self.balance_cache(&plan);
+        execute::query(self, &mut plan)
+    }
+
+    // Text probes touch individual compression blocks, often 1 MiB each
+    // on older archives. Let those blocks borrow space from the page cache
+    // only while that access pattern is active. The total stays fixed.
+    fn balance_cache(&mut self, plan: &plan::Plan) {
+        let Some(index) = &self.index else { return; };
+        let total = self.capacity + index.block_budget;
+        let probe = plan.filters.iter().any(|(c, t)| {
+            matches!(t, plan::Test::Contains(s, false) if s.len() >= 3) && grams::eligible(self, plan, *c)
+        });
+        let budget = if probe { total - total / 3 } else { (total / 5).min(256 << 20) };
+        if budget == index.block_budget { return; }
+        let index = self.index.as_mut().unwrap();
+        index.blocks.resize(budget);
+        index.block_budget = budget;
+        self.capacity = total - budget;
+        self.reserve(0);
+    }
+
+    /// Drop decoded inputs. Query results and partial aggregates are never retained.
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.codes.clear();
+        if let Some(index) = &mut self.index {
+            index.blocks = crate::encoded::BlockCache::new(index.block_budget);
+        }
+        self.used = 0;
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.used + self.index.as_ref().map_or(0, |i| i.blocks.cached_bytes())
+    }
+
+    fn batches(&self) -> Vec<Batch> {
+        self.rows.iter().map(|&len| Batch {
+            len, pages: vec![None; self.columns.len()], codes: vec![None; self.columns.len()],
+        }).collect()
+    }
+
+    fn reserve(&mut self, bytes: usize) -> bool {
+        if bytes > self.capacity { return false; }
+        while self.used > self.capacity - bytes {
+            let page = self.pages.iter().map(|(&k, (_, t))| (*t, k)).min();
+            let codes = self.codes.iter().map(|(&k, (_, t))| (*t, k)).min();
+            if let Some((t, old)) = page && codes.is_none_or(|(age, _)| t <= age) {
+                self.used -= self.pages.remove(&old).unwrap().0.size();
+            } else if let Some((_, old)) = codes {
+                self.used -= self.codes.remove(&old).unwrap().0.size();
+            }
+        }
+        self.used += bytes;
+        true
+    }
+
+    fn fetch(&mut self, batches: &mut [Batch], fields: &[usize], parts: &[usize]) -> Result<()> {
+        self.fetch_view(batches, fields, parts, false)
+    }
+
+    fn fetch_view(&mut self, batches: &mut [Batch], fields: &[usize], parts: &[usize], offsets_only: bool) -> Result<()> {
+        self.tick = self.tick.wrapping_add(1);
+        let mut missing = Vec::new();
+        for &part in parts {
+            for &col in fields {
+                if batches[part].pages[col].is_some() { continue; }
+                let key = (part, col);
+                if !offsets_only && self.pages.get(&key).is_some_and(|(p, _)|
+                    p.text.as_ref().is_some_and(|d| d.bytes.is_none()))
+                {
+                    self.used -= self.pages.remove(&key).unwrap().0.size();
+                }
+                if let Some((page, age)) = self.pages.get_mut(&key) {
+                    *age = self.tick;
+                    batches[part].pages[col] = Some(page.clone());
+                } else {
+                    missing.push((part, col));
+                }
+            }
+        }
+        // A fixed worker stride can give all the large text payloads to
+        // one worker. Pull pages as readers finish but admit in plan order.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for wave in missing.chunks(8 * pool::query_threads(0)) {
+            let next = AtomicUsize::new(0);
+            let mut pages = pool::collect_parallel(wave.len(), |_| {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let (p, c) = wave[i];
+                let path = self.root.join(p.to_string()).join(c.to_string());
+                (i, Page::load(&path, self.rows[p], self.columns[c].1, offsets_only))
+            });
+            pages.sort_unstable_by_key(|v| v.0);
+            for (i, page) in pages {
+                let key = wave[i];
+                let page = Arc::new(page?);
+                let bytes = page.size();
+                batches[key.0].pages[key.1] = Some(page.clone());
+                if self.reserve(bytes) {
+                    self.pages.insert(key, (page, self.tick));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Batch {
+    len: usize,
+    pages: Vec<Option<Arc<Page>>>,
+    codes: Vec<Option<Arc<codes::Codes>>>,
+}
+
+impl Batch {
+    fn page(&self, col: usize) -> &Page {
+        self.pages[col].as_deref().expect("bound input was projected")
+    }
+}

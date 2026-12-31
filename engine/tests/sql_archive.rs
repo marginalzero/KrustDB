@@ -1,0 +1,400 @@
+#![cfg(feature = "sql")]
+
+use krustdb_engine::{
+    Column, Value, storage,
+    sql::{SqlType, SqlValue::{self, BigInt as N, Double, Null, Varchar}, archive::Archive},
+};
+use std::{fs, path::Path};
+use tempfile::TempDir;
+
+fn vector(dir: &Path, name: &str, col: Column) {
+    // These temporary inputs test archive reads. Durable publication also
+    // requires permission to flush a directory handle on Windows.
+    let bytes = storage::encode(&Value::Vector(col)).unwrap();
+    fs::write(dir.join(name), bytes).unwrap();
+}
+
+fn text(s: &str) -> SqlValue { Varchar(s.to_owned()) }
+fn decimal(n: i128) -> SqlValue { SqlValue::Decimal { coeff: n, scale: 0 } }
+
+fn fixture() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("columns"), "KrustColumns1 sales\n5 4\nid long\nlabel text\nqty long\nts long\n").unwrap();
+    let a = dir.path().join("0");
+    let b = dir.path().join("1");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    // Two distinct physical codes for tea, reversed dictionaries between
+    // parts, empty strings, UTF-8 and different physical integer widths.
+    vector(&a, "0", Column::Bytes(vec![1, 1, 2, 3, 4].into()));
+    vector(&a, "1", Column::Shorts(vec![0, 0, 1, 2, 3].into()));
+    vector(&a, "1.off", Column::Ints(vec![0, 3, 5, 5, 8].into()));
+    vector(&a, "1.str", Column::Bytes("teaétea".as_bytes().to_vec().into()));
+    vector(&a, "2", Column::Ints(vec![7, -2, 5, 9, 1].into()));
+    vector(&a, "3", Column::Longs(vec![-1, 59, 60, 61, 3601].into()));
+    vector(&b, "0", Column::Longs(vec![2, 1, 3, 4].into()));
+    vector(&b, "1", Column::Bytes(vec![0, 1, 0, 2].into()));
+    vector(&b, "1.off", Column::Ints(vec![0, 2, 5, 5].into()));
+    vector(&b, "1.str", Column::Bytes("étea".as_bytes().to_vec().into()));
+    vector(&b, "2", Column::Shorts(vec![2, 3, 6, -1].into()));
+    vector(&b, "3", Column::Ints(vec![119, 3600, 3660, 3661].into()));
+    dir
+}
+
+#[test]
+fn exact_grouped_and_global_reductions_with_cache_eviction() {
+    let dir = fixture();
+    for cache in [0, 12, 128, 8192] {
+        let mut db = Archive::open(dir.path(), cache).unwrap();
+        for _ in 0..2 {
+            let r = db.query("SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT label), SUM(qty), SUM(qty + 2), MIN(label), MAX(ts) FROM sales").unwrap();
+            assert_eq!(r.rows, vec![vec![N(9), N(4), N(3), decimal(30), decimal(48), text(""), N(3661)]]);
+            assert_eq!(r.fields[3].data_type, SqlType::Decimal { precision: 38, scale: 0 });
+            let r = db.query("SELECT label, COUNT(*) AS c, COUNT(DISTINCT id), SUM(qty), AVG(qty) FROM sales GROUP BY label ORDER BY c DESC").unwrap();
+            assert_eq!(r.rows, vec![
+                vec![text("tea"), N(4), N(2), decimal(9), Double(2.25)],
+                vec![text("é"), N(3), N(2), decimal(13), Double(13.0/3.0)],
+                vec![text(""), N(2), N(2), decimal(8), Double(4.0)],
+            ]);
+            let r = db.query("SELECT id, id - 1, COUNT(*), MIN(qty), MAX(label) FROM sales GROUP BY id, id - 1 HAVING COUNT(*) >= 2 ORDER BY 3 DESC, 1 LIMIT 2 OFFSET 1").unwrap();
+            assert_eq!(r.rows, vec![vec![N(2), N(1), N(2), N(2), text("é")], vec![N(3), N(2), N(2), N(6), text("é")]]);
+            assert!(db.cached_bytes() <= cache);
+        }
+        if cache > 0 { assert!(db.cached_bytes() > 0); }
+        db.clear();
+        assert_eq!(db.cached_bytes(), 0);
+    }
+}
+
+#[test]
+fn top_k_replays_only_winning_groups_and_preserves_duplicate_rows() {
+    let dir = fixture();
+    let mut db = Archive::open(dir.path(), 4096).unwrap();
+    let r = db.query("SELECT id, label, COUNT(*) AS n, SUM(qty), AVG(qty), COUNT(DISTINCT ts), MIN(qty) FROM sales GROUP BY id, label ORDER BY n DESC LIMIT 2 OFFSET 1").unwrap();
+    assert_eq!(r.rows, vec![
+        vec![N(2), text("é"), N(2), decimal(7), Double(3.5), N(2), N(2)],
+        vec![N(3), text(""), N(1), decimal(9), Double(9.0), N(1), N(9)],
+    ]);
+    let r = db.query("SELECT id, label, COUNT(*) FROM sales GROUP BY id, label LIMIT 2 OFFSET 1").unwrap();
+    assert_eq!(r.rows, vec![vec![N(2), text("é"), N(2)], vec![N(3), text(""), N(1)]]);
+    let r = db.query("SELECT id, CASE WHEN id = 3 THEN label ELSE '' END AS k, COUNT(*) FROM sales GROUP BY id, k ORDER BY 1, 2").unwrap();
+    assert_eq!(r.rows, vec![
+        vec![N(1), text(""), N(3)], vec![N(2), text(""), N(2)], vec![N(3), text(""), N(1)],
+        vec![N(3), text("é"), N(1)], vec![N(4), text(""), N(2)],
+    ]);
+}
+
+#[test]
+fn projection_filtering_early_dates_and_empty_windows() {
+    let dir = fixture();
+    let mut db = Archive::open(dir.path(), 0).unwrap();
+    let r = db.query("SELECT label, OCTET_LENGTH(label), MINUTE_OF_HOUR(ts), MINUTE_START(ts) FROM sales WHERE qty IN (5,7) AND label NOT LIKE '%zz%' ORDER BY ts").unwrap();
+    assert_eq!(r.rows, vec![vec![text("tea"), N(3), N(59), N(-60)], vec![text("é"), N(2), N(1), N(60)]]);
+    let r = db.query("SELECT COUNT(*), SUM(qty), AVG(qty), MIN(id), MAX(label), COUNT(DISTINCT ts) FROM sales WHERE id < 0").unwrap();
+    assert_eq!(r.rows, vec![vec![N(0), Null, Null, Null, Null, N(0)]]);
+    assert!(db.query("SELECT * FROM sales ORDER BY label LIMIT 0").unwrap().rows.is_empty());
+    assert!(db.query("SELECT COUNT(*) FROM sales LIMIT 1 OFFSET 2").unwrap().rows.is_empty());
+    assert!(db.query("SELECT label FROM sales WHERE label = 'no' ORDER BY ts").unwrap().rows.is_empty());
+    // A missing cold column must not be opened for an eliminated partition.
+    fs::remove_file(dir.path().join("1/1.str")).unwrap();
+    assert_eq!(db.query("SELECT * FROM sales WHERE ts < 0").unwrap().rows, vec![vec![N(1), text("tea"), N(7), N(-1)]]);
+    assert_eq!(db.query("SELECT label FROM sales ORDER BY ts LIMIT 1").unwrap().rows, vec![vec![text("tea")]]);
+    assert!(db.query("SELECT label FROM sales").is_err());
+}
+
+#[test]
+fn exact_distinct_pairs_across_small_compound_keys() {
+    let dir = fixture();
+    for cache in [0, 4096] {
+        let mut db = Archive::open(dir.path(), cache).unwrap();
+        let r = db.query("SELECT id, label, COUNT(DISTINCT qty), COUNT(DISTINCT label), COUNT(*) FROM sales GROUP BY id, label ORDER BY 5 DESC, id, label LIMIT 2").unwrap();
+        assert_eq!(r.rows, vec![
+            vec![N(1), text("tea"), N(3), N(1), N(3)],
+            vec![N(2), text("é"), N(2), N(1), N(2)],
+        ]);
+    }
+}
+
+#[test]
+fn minute_buckets_preserve_pre_epoch_times_and_deep_offsets() {
+    let dir = fixture();
+    let mut db = Archive::open(dir.path(), 8192).unwrap();
+    let r = db.query("SELECT MINUTE_START(ts) AS bucket, COUNT(*) FROM sales GROUP BY bucket ORDER BY bucket").unwrap();
+    assert_eq!(r.rows, vec![
+        vec![N(-60), N(1)], vec![N(0), N(1)], vec![N(60), N(3)], vec![N(3600), N(2)], vec![N(3660), N(2)],
+    ]);
+    let r = db.query("SELECT MINUTE_OF_HOUR(ts) AS m, COUNT(*) FROM sales GROUP BY m ORDER BY m LIMIT 2 OFFSET 1").unwrap();
+    assert_eq!(r.rows, vec![vec![N(1), N(5)], vec![N(59), N(1)]]);
+    let r = db.query("SELECT COUNT(*) FROM sales WHERE qty >= 2 HAVING COUNT(*) > 5").unwrap();
+    assert_eq!(r.rows, vec![vec![N(6)]]);
+    let r = db.query("SELECT COUNT(*) FROM sales WHERE qty < 1 HAVING COUNT(*) > 2").unwrap();
+    assert!(r.rows.is_empty());
+}
+
+#[test]
+fn rejects_unsupported_queries_and_malformed_dictionaries() {
+    let dir = fixture();
+    let mut db = Archive::open(dir.path(), 0).unwrap();
+    for sql in [
+        "SELECT id FROM other", "SELECT id, COUNT(*) FROM sales",
+        "SELECT SUM(label) FROM sales", "SELECT * FROM sales LIMIT -1",
+        "SELECT DISTINCT id FROM sales", "SELECT id FROM sales WHERE label LIKE 'tea%'",
+        "SELECT * FROM sales WHERE qty = '7'", "SELECT * FROM sales WHERE id = 1 OR id = 2",
+        "SELECT COUNT(*) FROM sales GROUP BY 1", "SELECT id FROM sales ORDER BY 2",
+        "SELECT id FROM sales; SELECT id FROM sales", "DELETE FROM sales",
+    ] {
+        assert!(db.query(sql).is_err(), "{sql}");
+    }
+    let a = dir.path().join("0");
+    vector(&a, "1.off", Column::Ints(vec![0, 4, 5, 8].into()));
+    assert!(db.query("SELECT label FROM sales").unwrap_err().contains("dictionary"));
+    vector(&a, "1.off", Column::Ints(vec![0, 3, 5, 5, 8].into()));
+    vector(&a, "1", Column::Shorts(vec![0, -1, 2, 1, 3].into()));
+    assert!(db.query("SELECT label FROM sales").unwrap_err().contains("dictionary"));
+    for manifest in ["", "KrustColumns1 sales\n0\ny long", "KrustColumns1 sales\n1\nx long\nX text",
+                     "KrustColumns1 sales\n1\n../file long", "KrustColumns1 sales\n1\nx bool"] {
+        fs::write(dir.path().join("columns"), manifest).unwrap();
+        assert!(Archive::open(dir.path(), 0).is_err());
+    }
+}
+
+#[test]
+fn ordered_blocks_prune_predicate_columns_only_when_proven() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 t\n2049 2049\nid long\nflag long\n").unwrap();
+    for i in 0..2 {
+        let part = root.join(i.to_string());
+        fs::create_dir(&part).unwrap();
+        let values: Vec<i64> = (0..2049).map(|x| x + 50_000 * i).collect();
+        vector(&part, "0", Column::Longs(values.into()));
+        if i == 0 {
+            vector(&part, "1", Column::Bytes((0..2049).map(|x| u8::from(x >= 1020)).collect::<Vec<_>>().into()));
+        }
+    }
+    let mut db = Archive::open(root, 0).unwrap();
+    let r = db.query("SELECT id FROM t WHERE flag = 1 ORDER BY id + 8 LIMIT 3 OFFSET 3").unwrap();
+    assert_eq!(r.rows, vec![vec![N(1023)], vec![N(1024)], vec![N(1025)]]);
+    // The last partition has no flag file. Descending order needs that
+    // partition and must propagate the read error.
+    assert!(db.query("SELECT id FROM t WHERE flag = 1 ORDER BY id DESC LIMIT 1").is_err());
+}
+
+#[test]
+fn dictionary_top_k_handles_unused_codes_and_duplicate_spellings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 t\n2051\nid long\nlabel text\n").unwrap();
+    let part = root.join("0");
+    fs::create_dir(&part).unwrap();
+    vector(&part, "0", Column::Longs((0..2051).collect::<Vec<_>>().into()));
+    // Code 0 has the smallest spelling but no rows. Codes 1 and 2 tie.
+    let codes: Vec<u8> = (0..2051).map(|i| [2, 3, 1, 4][i % 4]).collect();
+    vector(&part, "1", Column::Bytes(codes.into()));
+    vector(&part, "1.off", Column::Ints(vec![0, 1, 2, 3, 3, 4].into()));
+    vector(&part, "1.str", Column::Bytes(b"abbc".to_vec().into()));
+    let mut db = Archive::open(root, 0).unwrap();
+    let r = db.query("SELECT id FROM t WHERE label <> '' ORDER BY label LIMIT 1").unwrap();
+    assert_eq!(r.rows, vec![vec![N(0)]]);
+    let r = db.query("SELECT id FROM t WHERE label <> '' ORDER BY label LIMIT 2 OFFSET 1").unwrap();
+    assert_eq!(r.rows, vec![vec![N(2)], vec![N(4)]]);
+    let r = db.query("SELECT label, id FROM t ORDER BY label DESC LIMIT 2").unwrap();
+    assert_eq!(r.rows, vec![vec![text("c"), N(3)], vec![text("c"), N(7)]]);
+}
+
+#[test]
+fn indexed_group_keys_are_only_decoded_after_ranking() {
+    let dir = fixture();
+    let root = dir.path();
+    let sql = [
+        "SELECT label, COUNT(*) FROM sales WHERE label <> '' AND ts < 0 GROUP BY label",
+        "SELECT count(distinct label) FROM sales WHERE ts > 3000",
+        "SELECT label, count(*) FROM sales WHERE ts < -100 GROUP BY label",
+        "SELECT count(distinct label), count(*) FROM sales",
+        "SELECT count(*) FROM sales WHERE label = ''",
+        "SELECT label, count(*) AS n, count(distinct id) FROM sales WHERE label <> '' GROUP BY label ORDER BY n DESC",
+        "SELECT id, label, label AS again, count(*) AS n FROM sales GROUP BY label,id ORDER BY n DESC LIMIT 5",
+        "SELECT id, count(distinct label) FROM sales GROUP BY id ORDER BY 2 DESC",
+        "SELECT label, count(*) FROM sales GROUP BY label ORDER BY label DESC",
+        "SELECT label, count(*) FROM sales GROUP BY label ORDER BY 2 DESC, label LIMIT 1 OFFSET 1",
+        "SELECT count(*), sum(octet_length(label)), avg(octet_length(label)) FROM sales WHERE label <> ''",
+        "SELECT min(label), max(label), sum(octet_length(label)) FROM sales",
+        "SELECT id, avg(octet_length(label)) FROM sales GROUP BY id ORDER BY 1",
+        "SELECT count(*) FROM sales WHERE label LIKE '%é%'",
+        "SELECT label FROM sales WHERE label <> '' ORDER BY label",
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = sql.iter().map(|q| plain.query(q).unwrap_or_else(|e| panic!("{q}: {e}"))).collect();
+    Archive::build_index(root).unwrap();
+    assert!(Archive::build_index(root).is_err());
+    for capacity in [0, 12, 4096] {
+        let mut db = Archive::open(root, capacity).unwrap();
+        for i in (0..sql.len()).chain((0..sql.len()).rev()) {
+            let actual = db.query(sql[i]).unwrap();
+            assert_eq!(actual.fields, expected[i].fields, "{}", sql[i]);
+            assert_eq!(actual.rows, expected[i].rows, "{}", sql[i]);
+            assert!(db.cached_bytes() <= capacity);
+        }
+        db.clear();
+        assert_eq!(db.cached_bytes(), 0);
+    }
+}
+
+#[test]
+fn count_ranking_skips_measure_pages_outside_the_requested_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 t\n70 40 7\na long\nb long\nqty long\n").unwrap();
+    for (part, n) in [70, 40, 7].into_iter().enumerate() {
+        let p = root.join(part.to_string());
+        fs::create_dir(&p).unwrap();
+        let key = (part as i64 + 1) * 1_000_000_000_003;
+        vector(&p, "0", Column::Longs(vec![key; n].into()));
+        vector(&p, "1", Column::Longs(vec![-key; n].into()));
+        vector(&p, "2", Column::Ints((0..n as i32).collect::<Vec<_>>().into()));
+    }
+    Archive::build_index(root).unwrap();
+    // The largest group is skipped. Neither point gathering nor the page
+    // fallback should touch this measure. Selecting that group must fail.
+    fs::remove_file(root.join("0/2")).unwrap();
+    let stmt = "SELECT COUNT(*) AS n, SUM(qty), MIN(qty), MAX(qty) FROM t GROUP BY a, b ORDER BY n DESC LIMIT 1";
+    for budget in [0, 1 << 20] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for (offset, expected) in [(1, vec![N(40), decimal(780), N(0), N(39)]), (2, vec![N(7), decimal(21), N(0), N(6)])] {
+            assert_eq!(db.query(&format!("{stmt} OFFSET {offset}")).unwrap().rows, vec![expected]);
+        }
+        assert!(db.query(&format!("{stmt} OFFSET 3")).unwrap().rows.is_empty());
+        assert!(db.query(stmt).is_err());
+    }
+}
+
+#[test]
+fn indexed_lengths_and_distinct_need_no_string_payload() {
+    let dir = fixture();
+    let root = dir.path();
+    Archive::build_index(root).unwrap();
+    // Simulate a missing cold payload after indexing. The two covered
+    // queries should issue no reads of it, but projecting text must fail.
+    fs::remove_file(root.join("0/1.str")).unwrap();
+    let mut db = Archive::open(root, 4096).unwrap();
+    assert_eq!(db.query("SELECT count(distinct label) FROM sales").unwrap().rows, vec![vec![N(3)]]);
+    assert_eq!(db.query("SELECT sum(octet_length(label)) FROM sales WHERE label <> ''").unwrap().rows,
+        vec![vec![decimal(18)]]);
+    assert!(db.query("SELECT label FROM sales").is_err());
+    assert!(db.query("SELECT label, count(*) FROM sales GROUP BY label").is_err());
+    assert!(db.cached_bytes() <= 4096);
+}
+
+#[test]
+fn equality_indexes_preserve_wide_numbers_and_reject_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 t\n8 8\nid long\n").unwrap();
+    for i in 0..2 {
+        let part = root.join(i.to_string());
+        fs::create_dir(&part).unwrap();
+        vector(&part, "0", Column::Longs(vec![i64::MAX, i64::MIN, i, i, i64::MAX, i, i64::MIN, i].into()));
+    }
+    Archive::build_index(root).unwrap();
+    let mut db = Archive::open(root, 2048).unwrap();
+    assert_eq!(db.query("SELECT COUNT(DISTINCT id) FROM t").unwrap().rows, vec![vec![N(4)]]);
+    assert_eq!(db.query("SELECT id, COUNT(*) FROM t GROUP BY id ORDER BY 2 DESC LIMIT 2").unwrap().rows,
+        vec![vec![N(i64::MAX), N(4)], vec![N(i64::MIN), N(4)]]);
+    assert_eq!(db.query("SELECT id FROM t GROUP BY id ORDER BY id LIMIT 2").unwrap().rows,
+        vec![vec![N(i64::MIN)], vec![N(0)]]);
+    assert_eq!(db.query("SELECT id, id-1, count(*) FROM t GROUP BY id,id-1 ORDER BY 3 DESC LIMIT 1").unwrap().rows,
+        vec![vec![N(i64::MAX), N(i64::MAX - 1), N(4)]]);
+    assert!(db.query("SELECT id+1, count(*) FROM t GROUP BY id+1 ORDER BY 2 DESC LIMIT 1").is_err());
+    assert_eq!(db.query("SELECT count(distinct id+1) FROM t").unwrap().rows, vec![vec![N(4)]]);
+    // A translated key does not require opening its source when only
+    // the counts are requested. Make any unintended access observable.
+    db.clear();
+    fs::remove_file(root.join("0/0")).unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM t GROUP BY id,id+1 ORDER BY 1 DESC LIMIT 1").unwrap().rows,
+        vec![vec![N(4)]]);
+    let path = root.join("scan/0");
+    let mut contents = fs::read(&path).unwrap();
+    *contents.last_mut().unwrap() ^= 1;
+    fs::write(&path, &contents).unwrap();
+    db.clear();
+    assert!(db.query("SELECT COUNT(DISTINCT id) FROM t").is_err());
+    fs::write(&path, b"bad").unwrap();
+    assert!(db.query("SELECT COUNT(DISTINCT id) FROM t").is_err());
+    fs::write(root.join("columns"), "KrustColumns1 t\n8 8\nother long\n").unwrap();
+    assert!(Archive::open(root, 0).is_err());
+}
+
+#[test]
+fn failed_index_build_does_not_publish_partial_data() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::remove_file(root.join("1/1.str")).unwrap();
+    assert!(Archive::build_index(root).is_err());
+    assert!(!root.join("scan").exists());
+    assert!(!root.join(".scan-building").exists());
+    let mut db = Archive::open(root, 0).unwrap();
+    assert_eq!(db.query("SELECT COUNT(*) FROM sales").unwrap().rows, vec![vec![N(9)]]);
+}
+
+#[test]
+fn substring_index_is_exact_across_boundaries_and_cache_evictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 8192;
+    fs::write(root.join("columns"), format!("KrustColumns1 t\n{n}\nid long\ns text\n")).unwrap();
+    let part = root.join("0");
+    fs::create_dir(&part).unwrap();
+    vector(&part, "0", Column::Ints((0..n).collect::<Vec<i32>>().into()));
+    vector(&part, "1", Column::Ints((0..n).collect::<Vec<i32>>().into()));
+    let mut offsets = vec![0];
+    let mut bytes = vec![b'a'; 16_384 - 16 - 2];
+    // The literal starts in one filter block and ends in the next.
+    bytes.extend_from_slice("café north".as_bytes());
+    offsets.push(bytes.len() as i32);
+    for i in 1..n - 2 {
+        bytes.extend(std::iter::repeat_n(b'x', 550));
+        bytes.extend_from_slice(match i {
+            11 => b"abc---bcd---cde", // all trigrams but no match
+            1888 => b"abcde",
+            7177 => "café north".as_bytes(),
+            _ => b"other",
+        });
+        offsets.push(bytes.len() as i32);
+    }
+    bytes.resize((5 << 20) - 16, b'z');
+    offsets.push(bytes.len() as i32);
+    offsets.push(bytes.len() as i32); // empty entry on a 64-block boundary
+    vector(&part, "1.off", Column::Ints(offsets.into()));
+    vector(&part, "1.str", Column::Bytes(bytes.into()));
+    let sql = [
+        "SELECT COUNT(*) FROM t WHERE s LIKE '%abcde%'",
+        "SELECT id FROM t WHERE s LIKE '%café%' ORDER BY id DESC LIMIT 3",
+        "SELECT MIN(s),MAX(s),COUNT(*) FROM t WHERE s LIKE '%café north%'",
+        "SELECT id, s FROM t WHERE id >= 8191 AND s NOT LIKE '%café%'",
+        "SELECT COUNT(*) FROM t WHERE s LIKE '%missing term%'",
+        "SELECT SUM(octet_length(s)) FROM t WHERE s <> ''",
+        "SELECT COUNT(*) FROM t WHERE s LIKE '%fé%' AND s NOT LIKE '%north%'",
+        "SELECT s FROM t WHERE id = 11",
+        "SELECT COUNT(*) FROM t WHERE s LIKE '%xx%'",
+        "SELECT COUNT(DISTINCT s) FROM t WHERE s LIKE '%café%'",
+        "SELECT s,COUNT(*) FROM t WHERE s LIKE '%abcde%' GROUP BY s",
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = sql.iter().map(|q| plain.query(q).unwrap().rows).collect();
+    assert_eq!(expected[0], vec![vec![N(1)]]);
+    assert_eq!(expected[1], vec![vec![N(7177)], vec![N(0)]]);
+    assert_eq!(expected[3], vec![vec![N(8191), text("")]]);
+    Archive::build_index(root).unwrap();
+    assert!(root.join("scan/1.grams").is_file());
+    for capacity in [0, 32 << 10, 32 << 20] {
+        let mut db = Archive::open(root, capacity).unwrap();
+        for i in (0..sql.len()).chain((0..sql.len()).rev()) {
+            assert_eq!(db.query(sql[i]).unwrap().rows, expected[i], "{}", sql[i]);
+            assert!(db.cached_bytes() <= capacity);
+        }
+        db.clear();
+        assert_eq!(db.cached_bytes(), 0);
+    }
+    fs::write(root.join("scan/1.grams"), b"truncated").unwrap();
+    assert!(Archive::open(root, 0).unwrap().query(sql[0]).is_err());
+}

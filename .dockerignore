@@ -1,0 +1,9 @@
+.git
+.docs
+**/target
+dist
+documentation/opti
+documentation/CONCURRENCY-COORDINATION.md
+benchmarks
+.venv
+**/__pycache__

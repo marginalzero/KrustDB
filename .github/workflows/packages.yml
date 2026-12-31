@@ -1,0 +1,74 @@
+name: Native packages
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: deployment/packaging/build.sh
+      - name: Smoke test the packaged binary and reopen its log
+        run: |
+          cd dist
+          shasum -a 256 -c *.sha256
+          tar -xzf *.tar.gz
+          cmp ../LICENSE krustdb/LICENSE
+          krustdb/bin/krustdb --version
+          test "$(krustdb/bin/krustdb -L test.log -e 'counter:40+2')" = 42
+          krustdb/bin/krustdb --backup-log test.log restored
+          test "$(krustdb/bin/krustdb -L restored/test.log -e 'counter')" = 42
+      - name: Read and rotate encrypted files with the packaged binary
+        run: python3 engine/tests/encrypted_storage.py --subject dist/krustdb/bin/krustdb
+      - name: Recover from a full device filesystem under a 512 MiB limit
+        if: runner.os == 'Linux'
+        run: sudo sh deployment/packaging/linux-device-check.sh "$PWD/dist/krustdb/bin/krustdb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krustdb-${{ matrix.runner }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+  windows-storage:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked -p krustdb-engine --test native_lock --test native_publication --test native_shell
+      - run: python deployment/packaging/windows.py
+      - name: Verify the release archive and restore a separate database
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Get-Item dist/*.zip
+          $digest = (Get-Content "$($archive.FullName).sha256").Split(' ')[0]
+          if ((Get-FileHash $archive.FullName -Algorithm SHA256).Hash -ne $digest) { throw 'Checksum mismatch' }
+          Expand-Archive $archive.FullName -DestinationPath $env:RUNNER_TEMP/krustdb-package
+          $license = "$env:RUNNER_TEMP/krustdb-package/krustdb/LICENSE"
+          if ((Get-FileHash $license).Hash -ne (Get-FileHash LICENSE).Hash) { throw 'Packaged license mismatch' }
+          $db = "$env:RUNNER_TEMP/krustdb-package/krustdb/bin/krustdb.exe"
+          Push-Location $env:RUNNER_TEMP/krustdb-package
+          & $db --version
+          if ($LASTEXITCODE -ne 0) { throw 'Version flag failed' }
+          $value = & $db -L store.log -e 'counter:40+2'
+          if ($LASTEXITCODE -ne 0 -or $value -ne '42') { throw 'Failed to initialize database' }
+          & $db --backup-log store.log restored
+          if ($LASTEXITCODE -ne 0) { throw 'Backup failed' }
+          $value = & $db -L restored/store.log -e counter
+          if ($LASTEXITCODE -ne 0 -or $value -ne '42') { throw 'Unexpected restored value' }
+          Pop-Location
+          python engine/tests/encrypted_storage.py --subject $db
+          if ($LASTEXITCODE -ne 0) { throw 'Encrypted file rotation failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krustdb-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256

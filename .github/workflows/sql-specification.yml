@@ -1,0 +1,52 @@
+name: SQL specification
+run-name: SQL specification for PR ${{ github.event.pull_request.number }}
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sql-specification-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  default-build:
+    name: Default CLI and SQL feature boundary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the default build and q and k support
+        run: |
+          rustup default stable
+          cargo test --locked -p krustdb-engine --no-default-features --test sql_cli
+
+  specification:
+    name: SQL specification and q compatibility
+    # The external test action can only be resolved from a private repository.
+    if: github.event.repository.private && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ENGINE_REVISION: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Build the pull request revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ENGINE_REVISION"
+          rustup default stable
+          cargo build --release --locked -p krustdb-engine --bin krustdb
+      - name: Check SQL specifications against this build
+        uses: marginalzero/test_db/sql@2e4cd0c010609767ae46ed86af6bab5e20a5396396e2b9d34e9c1de23444e969
+        with:
+          binary: ${{ github.workspace }}/target/release/krustdb
+          engine-revision: ${{ env.ENGINE_REVISION }}
+          suite-revision: '2e4cd0c010609767ae46ed86af6bab5e20a5396396e2b9d34e9c1de23444e969'
+          clickhouse: 'true'

@@ -1,0 +1,668 @@
+//! Direct-address reductions over canonical codes. One writer per range
+//! avoids atomic counters. Discard all scratch, including counts, on return.
+use super::{Scalar, Packed, Piece, Batch, Cell, Codes, Field, Metric, Numbers, Plan, Row, Winner, Work, codes, compare, compare_by, pool, simd, take_best};
+use crate::fast_hash::FlatGroupTable;
+
+pub(super) fn distinct(ids: &Codes, jobs: &[Work]) -> i64 {
+    let words = ids.len.div_ceil(64);
+    let tasks = jobs.len().min(pool::query_threads(0));
+    if tasks == 0 { return 0; }
+    let bits = pool::collect_parallel(tasks, |t| {
+        let mut bits = vec![0u64; words];
+        for job in jobs[t..].iter().step_by(tasks) {
+            let page = &ids.ids[job.part];
+            for row in job.iter() {
+                let id = page[row.offset()] as usize;
+                bits[id / 64] |= 1 << (id % 64);
+            }
+        }
+        bits
+    });
+    simd::or_popcount_bitsets(&bits)
+}
+
+#[derive(Default, Clone, Copy)]
+struct Bin {
+    count: u32,
+    first: Row,
+}
+
+impl Bin {
+    fn add(&mut self, row: Row) {
+        if self.count == 0 { self.first = row; }
+        self.count += 1;
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.count != 0 && (self.count == 0 || other.first < self.first) { self.first = other.first; }
+        self.count += other.count;
+    }
+}
+
+enum Reduction<'a> {
+    Count,
+    Key,
+    Sum(Vec<i128>),
+    Distinct(&'a Codes, FlatGroupTable<u64>, Vec<u32>),
+}
+
+fn finish<'a>(plan: &Plan, batches: &'a [Batch], bins: &[Bin], state: &[Reduction<'_>]) -> Vec<Winner<'a>> {
+    let value = |id: usize, i: usize| {
+        let b = bins[id];
+        let f = &plan.fields[i];
+        let cell = match &state[i] {
+            Reduction::Count => Cell::Number(i128::from(b.count)),
+            Reduction::Key => f.input().unwrap().at(batches, b.first),
+            Reduction::Sum(sums) if matches!(f, Field::Avg(_)) => {
+                return Metric::Mean(sums[id] as f64 / f64::from(b.count));
+            }
+            Reduction::Sum(sums) => Cell::Number(sums[id]),
+            Reduction::Distinct(_, _, counts) => Cell::Number(i128::from(counts[id])),
+        };
+        Metric::Cell(cell)
+    };
+    let selected = (0..bins.len()).filter(|&i| {
+        bins[i].count != 0 && plan.having.is_none_or(|(op, v)| compare(op, i64::from(bins[i].count), v))
+    });
+    let k = plan.skip.saturating_add(plan.take);
+    let ids = if let &[(i, desc)] = plan.order.as_slice() && matches!(plan.fields[i], Field::Count)
+        && (1..=4096).contains(&k)
+    {
+        // Bound temporary storage and bypass dynamic field lookup for
+        // the common top-k frequency query.
+        let cmp = |&a: &usize, &b: &usize| {
+            let c = bins[a].count.cmp(&bins[b].count);
+            (if desc { c.reverse() } else { c }).then(bins[a].first.cmp(&bins[b].first))
+        };
+        let mut ids = Vec::with_capacity(k * 2);
+        let mut worst = None;
+        for id in selected {
+            if worst.is_some_and(|w| !cmp(&id, &w).is_lt()) { continue; }
+            ids.push(id);
+            if ids.len() == 2 * k {
+                worst = Some(*ids.select_nth_unstable_by(k - 1, cmp).1);
+                ids.truncate(k);
+            }
+        }
+        take_best(&mut ids, k, cmp);
+        ids
+    } else {
+        let mut ids: Vec<_> = selected.collect();
+        take_best(&mut ids, k, |&a, &b| {
+            compare_by(plan, |i| value(a, i).compare(value(b, i)), bins[a].first, bins[b].first)
+        });
+        ids
+    };
+    ids.into_iter().map(|id| Winner {
+        row: bins[id].first,
+        values: (0..state.len()).map(|i| value(id, i)).collect(),
+    }).collect()
+}
+
+#[derive(Clone, Copy)]
+enum PairKeys<'a> {
+    Single(&'a Codes),
+    Compound(&'a Packed<'a>, &'a [Batch]),
+}
+
+impl PairKeys<'_> {
+    fn visit(self, j: &Work, mut emit: impl FnMut(Row, u32)) {
+        match self {
+            Self::Single(ids) => {
+                let page = &ids.ids[j.part];
+                for row in j.iter() { emit(row, page[row.offset()]); }
+            }
+            Self::Compound(packed, batches) => for_each_packed_pair(packed, batches, j, emit),
+        }
+    }
+}
+
+fn pairs_by_codes(groups: usize, distinct: &Codes, jobs: &[Work], ids: &Codes) -> Vec<u32> {
+    pairs::<false>(groups, distinct, jobs, PairKeys::Single(ids)).1
+}
+
+/// Partition by the distinct ID so each pair has only one writer. The low
+/// bits are implicit in the slot number. Widen only when 32 bits cannot
+/// hold the remaining ID bits together with the group.
+fn pairs<const TRACK: bool>(
+    groups: usize, distinct: &Codes, jobs: &[Work], keys: PairKeys<'_>,
+) -> (Vec<Bin>, Vec<u32>) {
+    let bits = groups.next_power_of_two().ilog2();
+    // Keep the first-group table near 128 KiB per slot on x86. Larger
+    // tables avoid excessive scatter on the AArch64 direct-code path.
+    let width = if cfg!(target_arch = "x86_64") || TRACK { 32_768 } else { 262_144 };
+    let pages = distinct.len.div_ceil(width).max(pool::query_threads(0)).clamp(1, 256);
+    let needed = (distinct.len as u64).div_ceil(1u64 << (32 - bits)) as usize;
+    if needed <= 256 {
+        packed_pairs::<u32, TRACK>(groups, distinct, jobs, keys, pages.max(needed).next_power_of_two(), |k| k as u32)
+    } else {
+        packed_pairs::<u64, TRACK>(groups, distinct, jobs, keys, pages.next_power_of_two(), |k| k)
+    }
+}
+
+fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool>(
+    groups: usize, distinct: &Codes, jobs: &[Work], keys: PairKeys<'_>,
+    slots: usize, pack: impl Fn(u64) -> T + Sync,
+) -> (Vec<Bin>, Vec<u32>) {
+    let threads = pool::query_threads(0).min(slots);
+    let chunks = if cfg!(target_arch = "x86_64") || TRACK {
+        pool::query_threads(0).min(jobs.len())
+    } else {
+        jobs.len()
+    };
+    let shift = slots.trailing_zeros();
+    let mask = slots - 1;
+    let bits = groups.next_power_of_two().ilog2();
+    let scattered = pool::collect_parallel(chunks, |t| {
+        let total: usize = jobs[t..].iter().step_by(chunks).map(|j| j.range.len()).sum();
+        let cap = total.div_ceil(slots);
+        let mut parts: Vec<Vec<T>> = (0..slots).map(|_| Vec::with_capacity(cap + cap / 8)).collect();
+        let mut bins = if TRACK { vec![Bin::default(); groups] } else { Vec::new() };
+        for j in jobs[t..].iter().step_by(chunks) {
+            let d = &distinct.ids[j.part];
+            let mut previous = None;
+            keys.visit(j, |row, group| {
+                // Preserve all group weights. Repeated (group, distinct ID)
+                // pairs, however, only need one entry in the scatter buffer.
+                if TRACK { bins[group as usize].add(row); }
+                let id = d[row.offset()];
+                if previous == Some((group, id)) { return; }
+                previous = Some((group, id));
+                let key = (u64::from(id >> shift) << bits) | u64::from(group);
+                parts[id as usize & mask].push(pack(key));
+            });
+        }
+        (bins, parts)
+    });
+    let mut bins = if TRACK { vec![Bin::default(); groups] } else { Vec::new() };
+    let mut parts = Vec::with_capacity(scattered.len());
+    for (local, page) in scattered {
+        if TRACK {
+            for (b, x) in bins.iter_mut().zip(local) { b.merge(x); }
+        }
+        parts.push(page);
+    }
+    let mask = (1u64 << bits) - 1;
+    let partial = pool::collect_parallel(threads, |t| {
+        let mut counts = vec![0u32; groups];
+        let mut first = vec![u32::MAX; distinct.len.div_ceil(slots)];
+        for slot in (t..slots).step_by(threads) {
+            first.fill(u32::MAX);
+            let mut more = FlatGroupTable::with_capacity(256);
+            for part in &parts {
+                for &key in &part[slot] {
+                    let key = key.into();
+                    let id = (key & mask) as u32;
+                    let previous = &mut first[(key >> bits) as usize];
+                    if *previous == u32::MAX {
+                        *previous = id;
+                        counts[id as usize] += 1;
+                    } else if *previous != id {
+                        counts[id as usize] += u32::from(more.insert_or_get(key).1);
+                    }
+                }
+            }
+        }
+        counts
+    });
+    let mut total = vec![0u32; groups];
+    for v in partial {
+        for (t, c) in total.iter_mut().zip(v) { *t += c; }
+    }
+    (bins, total)
+}
+
+fn for_each_packed_pair(
+    packed: &Packed<'_>, batches: &[Batch], j: &Work, mut emit: impl FnMut(Row, u32),
+) {
+    if let [(p0, 0), (p1, shift1)] = packed.0.as_slice() {
+        let part = j.part;
+        let shift1 = *shift1;
+        enum Col<'a> {
+            Code(&'a [u32]),
+            Byte(&'a [u8], i64),
+            Short(&'a [i16], i64),
+            Int(&'a [i32], i64),
+            Long(&'a [i64], i64),
+        }
+        fn resolve<'b>(p: &'b Piece<'b>, batches: &'b [Batch], part: usize) -> Option<Col<'b>> {
+            match p {
+                Piece::Code(ids) => Some(Col::Code(&ids.ids[part])),
+                Piece::Raw(c, lo) => Some(match &batches[part].page(*c).values {
+                    Numbers::Byte(xs) => Col::Byte(xs, *lo),
+                    Numbers::Short(xs) => Col::Short(xs, *lo),
+                    Numbers::Int(xs) => Col::Int(xs, *lo),
+                    Numbers::Long(xs) => Col::Long(xs, *lo),
+                }),
+                _ => None,
+            }
+        }
+        if let (Some(c0), Some(c1)) = (resolve(p0, batches, part), resolve(p1, batches, part)) {
+            macro_rules! run_two {
+                ($e0:expr, $e1:expr) => {{
+                    if let Some(rows) = &j.rows {
+                        for &off in &rows[j.range.clone()] {
+                            let i = off as usize;
+                            emit(Row::new(part, off), ($e0)(i) | (($e1)(i) << shift1));
+                        }
+                    } else {
+                        for i in j.range.clone() {
+                            emit(Row::new(part, i as u32), ($e0)(i) | (($e1)(i) << shift1));
+                        }
+                    }
+                    return;
+                }};
+            }
+            match (c0, c1) {
+                (Col::Byte(a, lo0), Col::Code(b)) => run_two!(|i: usize| i64::from(a[i]).abs_diff(lo0) as u32, |i: usize| b[i]),
+                (Col::Code(a), Col::Byte(b, lo1)) => run_two!(|i: usize| a[i], |i: usize| i64::from(b[i]).abs_diff(lo1) as u32),
+                (Col::Code(a), Col::Code(b)) => run_two!(|i: usize| a[i], |i: usize| b[i]),
+                (Col::Short(a, lo0), Col::Code(b)) => run_two!(|i: usize| i64::from(a[i]).abs_diff(lo0) as u32, |i: usize| b[i]),
+                (Col::Code(a), Col::Short(b, lo1)) => run_two!(|i: usize| a[i], |i: usize| i64::from(b[i]).abs_diff(lo1) as u32),
+                (Col::Byte(a, lo0), Col::Byte(b, lo1)) => run_two!(|i: usize| i64::from(a[i]).abs_diff(lo0) as u32, |i: usize| i64::from(b[i]).abs_diff(lo1) as u32),
+                (Col::Int(a, lo0), Col::Code(b)) => run_two!(|i: usize| i64::from(a[i]).abs_diff(lo0) as u32, |i: usize| b[i]),
+                (Col::Code(a), Col::Int(b, lo1)) => run_two!(|i: usize| a[i], |i: usize| i64::from(b[i]).abs_diff(lo1) as u32),
+                (Col::Long(a, lo0), Col::Code(b)) => run_two!(|i: usize| a[i].abs_diff(lo0) as u32, |i: usize| b[i]),
+                (Col::Code(a), Col::Long(b, lo1)) => run_two!(|i: usize| a[i], |i: usize| b[i].abs_diff(lo1) as u32),
+                _ => {}
+            }
+        }
+    }
+    for row in j.iter() {
+        emit(row, packed.get(batches, row) as u32);
+    }
+}
+
+fn sums(key: &Scalar, ids: &Codes, jobs: &[Work], batches: &[Batch]) -> Vec<i128> {
+    let threads = pool::query_threads(0).min(jobs.len());
+    let partial = pool::collect_parallel(threads, |t| {
+        let mut totals = vec![0i128; ids.len];
+        for j in jobs[t..].iter().step_by(threads) {
+            let part = &batches[j.part];
+            let groups = &ids.ids[j.part];
+            macro_rules! accumulate {
+                ($value:expr) => {
+                    for row in j.iter() {
+                        totals[groups[row.offset()] as usize] += ($value)(row);
+                    }
+                };
+            }
+            match key {
+                Scalar::Number(c, delta) => {
+                    let xs = &part.page(*c).values;
+                    accumulate!(|row: Row| i128::from(xs.get(row.offset())) + i128::from(*delta));
+                }
+                Scalar::Length(c) => {
+                    let page = part.page(*c);
+                    let off = &page.text.as_ref().unwrap().offsets;
+                    accumulate!(|row: Row| {
+                        let code = page.values.get(row.offset()) as usize;
+                        i128::from(off[code + 1] - off[code])
+                    });
+                }
+                _ => accumulate!(|row| key.at(batches, row).number()),
+            }
+        }
+        totals
+    });
+    let mut total = vec![0i128; ids.len];
+    for v in partial {
+        for (t, c) in total.iter_mut().zip(v) { *t += c; }
+    }
+    total
+}
+
+/// A coarse histogram gives a rigorous upper bound on the count of every
+/// key in each bucket. Count candidate keys exactly and require the kth
+/// count to beat *every* omitted bucket, including ties. Uniform data or
+/// an inconclusive bound falls through to normal exhaustive grouping.
+pub(super) fn candidates(ids: &Codes, jobs: &[Work], width: usize, keep: usize, k: usize) -> Option<(Vec<usize>, u32)> {
+    let threads = pool::query_threads(0).min(jobs.len());
+    let partial = pool::collect_parallel(threads, |t| {
+        let mut bins = vec![0u32; width];
+        for j in jobs[t..].iter().step_by(threads) {
+            let page = &ids.ids[j.part];
+            for row in j.iter() {
+                bins[page[row.offset()] as usize & (width - 1)] += 1;
+            }
+        }
+        bins
+    });
+    let mut counts = vec![0u32; width];
+    for partial in partial {
+        for (n, c) in counts.iter_mut().zip(partial) { *n += c; }
+    }
+    let mut order: Vec<_> = (0..width).collect();
+    let (_, &mut boundary, _) = order.select_nth_unstable_by_key(keep, |&i| std::cmp::Reverse(counts[i]));
+    let threshold = counts[boundary];
+    if order[..keep].iter().filter(|&&i| counts[i] > threshold).count() < k { return None; }
+    order.truncate(keep);
+    Some((order, threshold))
+}
+
+fn frequent<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Codes, n: usize) -> Option<Vec<Winner<'a>>> {
+    let &[(index, true)] = plan.order.as_slice() else { return None };
+    let k = plan.skip.saturating_add(plan.take);
+    if plan.fields[index] != Field::Count || plan.having.is_some() || !(1..=64).contains(&k)
+        || n < 2_000_000 || ids.len < 262_144
+    {
+        return None;
+    }
+    let width = (n / 192).clamp(16_384, 262_144).next_power_of_two();
+    let threads = pool::query_threads(0).min(jobs.len());
+    let keep = (k * 8).max(64);
+    let (order, threshold) = candidates(ids, jobs, width, keep, k)?;
+    let stride = ids.len.div_ceil(width);
+    let len = keep * stride;
+    if len.saturating_mul(threads) > 4_194_304 { return None; }
+    let mut base = vec![u32::MAX; width];
+    for (i, &b) in order[..keep].iter().enumerate() { base[b] = (i * stride) as u32; }
+    let partial = pool::collect_parallel(threads, |t| {
+        let mut bins = vec![Bin::default(); len];
+        for j in jobs[t..].iter().step_by(threads) {
+            let page = &ids.ids[j.part];
+            for row in j.iter() {
+                let id = page[row.offset()] as usize;
+                let start = base[id & (width - 1)];
+                if start != u32::MAX { bins[start as usize + id / width].add(row); }
+            }
+        }
+        bins
+    });
+    let mut bins = vec![Bin::default(); len];
+    for partial in partial {
+        for (b, p) in bins.iter_mut().zip(partial) { b.merge(p); }
+    }
+    if bins.iter().filter(|b| b.count > threshold).take(k).count() != k { return None; }
+    let state: Vec<_> = plan.fields.iter().map(|f| {
+        if f == &Field::Count { Reduction::Count } else { Reduction::Key }
+    }).collect();
+    Some(finish(plan, batches, &bins, &state))
+}
+
+/// A few small categorical columns often fit in a single narrow ID. Use
+/// the same exact pair reduction without a hash table of composite groups.
+pub(super) fn compound_distinct<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], jobs: &[Work]) -> Option<Vec<Winner<'a>>> {
+    if keys.len() < 2 || jobs.is_empty() || !plan.fields.iter().any(|f| matches!(f, Field::Distinct(_))) {
+        return None;
+    }
+    let packed = Packed::build(keys, batches)?;
+    if packed.1 > 16 { return None; }
+    let size: usize = 1 << packed.1;
+    let mut distinct_fields = Vec::new();
+    for (i, field) in plan.fields.iter().enumerate() {
+        match field {
+            Field::Key(_) | Field::Count => {}
+            Field::Distinct(key) => distinct_fields.push((i, codes(key, batches)?)),
+            _ => return None,
+        }
+    }
+    // Count the groups and record their first rows while scattering
+    // the first distinct measure. Further measures need only the IDs.
+    let domain = PairKeys::Compound(&packed, batches);
+    let (_, first) = distinct_fields[0];
+    let (bins, first_counts) = pairs::<true>(size, first, jobs, domain);
+    let mut distinct_counts = vec![first_counts];
+    for &(_, other) in &distinct_fields[1..] {
+        distinct_counts.push(pairs::<false>(size, other, jobs, domain).1);
+    }
+    let mut distinct_iter = distinct_counts.into_iter();
+    let state: Vec<_> = plan.fields.iter().map(|field| match field {
+        Field::Key(_) => Reduction::Key,
+        Field::Count => Reduction::Count,
+        Field::Distinct(key) => {
+            Reduction::Distinct(codes(key, batches).unwrap(), FlatGroupTable::with_capacity(0), distinct_iter.next().unwrap())
+        }
+        _ => unreachable!(),
+    }).collect();
+    Some(finish(plan, batches, &bins, &state))
+}
+
+/// Time buckets often cover only a few hours or days. Derive the range
+/// from live pages and reduce into a bounded array, including before 1970.
+pub(super) fn time_counts<'a>(key: &Scalar, plan: &Plan, batches: &'a [Batch], jobs: &[Work]) -> Option<Vec<Winner<'a>>> {
+    let (Scalar::Minute(c) | Scalar::TruncateMinute(c)) = key else { return None };
+    if jobs.is_empty() || !plan.fields.iter().all(|f| matches!(f, Field::Key(_) | Field::Count)) {
+        return None;
+    }
+    let hour = matches!(key, Scalar::Minute(_));
+    let (lo, hi) = if hour { (0, 59) } else {
+        let (min, max) = jobs.iter().filter_map(|j| batches[j.part].page(*c).bounds)
+            .reduce(|(a, b), (x, y)| (a.min(x), b.max(y)))?;
+        (min.div_euclid(60), max.div_euclid(60))
+    };
+    let n: usize = jobs.iter().map(|j| j.range.len()).sum();
+    if hi.abs_diff(lo) >= n.clamp(60, 65_536) as u64 { return None; }
+    let len = (hi - lo + 1) as usize;
+    let threads = pool::query_threads(0).min(jobs.len());
+    let partial = pool::collect_parallel(threads, |t| {
+        let mut bins = vec![Bin::default(); len];
+        for j in jobs[t..].iter().step_by(threads) {
+            let times = &batches[j.part].page(*c).values;
+            for row in j.iter() {
+                let minute = times.get(row.offset()).div_euclid(60);
+                let id = if hour { minute.rem_euclid(60) } else { minute - lo };
+                bins[id as usize].add(row);
+            }
+        }
+        bins
+    });
+    let mut bins = vec![Bin::default(); len];
+    for partial in partial {
+        for (b, p) in bins.iter_mut().zip(partial) { b.merge(p); }
+    }
+    let state: Vec<_> = plan.fields.iter().map(|f| {
+        if f == &Field::Count { Reduction::Count } else { Reduction::Key }
+    }).collect();
+    Some(finish(plan, batches, &bins, &state))
+}
+
+// Accumulate short measures alongside the count. Every dictionary
+// offset fits in a signed 32-bit integer and there are fewer than 2^32
+// rows, so even the sum of all lengths fits in a signed 64-bit integer.
+fn lengths<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Codes, column: usize) -> Vec<Winner<'a>> {
+    let threads = pool::query_threads(0).min(jobs.len());
+    let counts = pool::collect_parallel(threads, |t| {
+        let mut bins = vec![(Bin::default(), 0i64); ids.len];
+        for job in jobs[t..].iter().step_by(threads) {
+            let groups = &ids.ids[job.part];
+            let page = batches[job.part].page(column);
+            let off = &page.text.as_ref().unwrap().offsets;
+            for row in job.iter() {
+                let i = row.offset();
+                let code = page.values.get(i) as usize;
+                let (bin, sum) = &mut bins[groups[i] as usize];
+                bin.add(row);
+                *sum += i64::from(off[code + 1] - off[code]);
+            }
+        }
+        bins
+    });
+    let mut bins = vec![Bin::default(); ids.len];
+    let mut sums = vec![0i128; ids.len];
+    for partial in counts {
+        for (i, (b, n)) in partial.into_iter().enumerate() {
+            bins[i].merge(b);
+            sums[i] += i128::from(n);
+        }
+    }
+    let state: Vec<_> = plan.fields.iter().map(|f| match f {
+        Field::Count => Reduction::Count,
+        Field::Key(_) => Reduction::Key,
+        _ => Reduction::Sum(std::mem::take(&mut sums)),
+    }).collect();
+    finish(plan, batches, &bins, &state)
+}
+
+/// A pair of narrow integer measures and the group count fit together
+/// in L2 for small domains. Fewer than 2^32 signed 32-bit inputs cannot
+/// overflow i64. Apply offsets after reduction in the wider accumulator.
+fn paired_totals<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Codes) -> Option<Vec<Winner<'a>>> {
+    let mut measures = plan.fields.iter().filter_map(|f| match f {
+        Field::Sum(x) | Field::Avg(x) => Some(x),
+        _ => None,
+    });
+    let Scalar::Number(a, da) = *measures.next()? else { return None };
+    let Scalar::Number(b, db) = *measures.next()? else { return None };
+    if measures.next().is_some() || jobs.iter().any(|j| {
+        [a, b].iter().any(|&c| matches!(batches[j.part].page(c).values, super::Numbers::Long(_)))
+    }) {
+        return None;
+    }
+    let threads = pool::query_threads(0).min(jobs.len());
+    let partial = pool::collect_parallel(threads, |t| {
+        let mut bins = vec![(Bin::default(), 0i64, 0i64); ids.len];
+        for j in jobs[t..].iter().step_by(threads) {
+            let codes = &ids.ids[j.part];
+            let x = &batches[j.part].page(a).values;
+            let y = &batches[j.part].page(b).values;
+            for row in j.iter() {
+                let i = row.offset();
+                let (bin, left, right) = &mut bins[codes[i] as usize];
+                bin.add(row);
+                *left += x.get(i);
+                *right += y.get(i);
+            }
+        }
+        bins
+    });
+    let mut bins = vec![Bin::default(); ids.len];
+    let mut left = vec![0i128; ids.len];
+    let mut right = vec![0i128; ids.len];
+    for part in partial {
+        for (i, (bin, x, y)) in part.into_iter().enumerate() {
+            bins[i].merge(bin);
+            left[i] += i128::from(x) + i128::from(bin.count) * i128::from(da);
+            right[i] += i128::from(y) + i128::from(bin.count) * i128::from(db);
+        }
+    }
+    let mut totals = [left, right].into_iter();
+    let mut state = Vec::with_capacity(plan.fields.len());
+    for f in &plan.fields {
+        state.push(match f {
+            Field::Key(_) => Reduction::Key,
+            Field::Count => Reduction::Count,
+            Field::Sum(_) | Field::Avg(_) => Reduction::Sum(totals.next()?),
+            Field::Distinct(x) => {
+                let other = codes(x, batches)?;
+                let counts = pairs_by_codes(ids.len, other, jobs, ids);
+                Reduction::Distinct(other, FlatGroupTable::with_capacity(0), counts)
+            }
+            _ => return None,
+        });
+    }
+    Some(finish(plan, batches, &bins, &state))
+}
+
+pub(super) fn grouped<'a>(plan: &Plan, batches: &'a [Batch], jobs: &[Work], ids: &Codes) -> Option<Vec<Vec<Winner<'a>>>> {
+    let n: usize = jobs.iter().map(|j| j.range.len()).sum();
+    if n == 0 || n * 3 < ids.len { return None; }
+    let mut active = Vec::new();
+    for (i, f) in plan.fields.iter().enumerate() {
+        match f {
+            Field::Key(_) | Field::Count => {}
+            Field::Min(_) | Field::Max(_) => return None,
+            Field::Distinct(x) if codes(x, batches).is_none() => return None,
+            _ => active.push((i, f.input().unwrap())),
+        }
+    }
+    let threads = pool::query_threads(0).min(jobs.len());
+    if active.is_empty() && let Some(top) = frequent(plan, batches, jobs, ids, n) {
+        return Some(vec![top]);
+    }
+    let private = if active.is_empty() { 512 * 1024 } else { 32 * 1024 / active.len() };
+    if ids.len <= private {
+        if active.len() >= 2 && let Some(rows) = paired_totals(plan, batches, jobs, ids) {
+            return Some(vec![rows]);
+        }
+        if let [(i, Scalar::Length(c))] = active.as_slice()
+            && matches!(plan.fields[*i], Field::Sum(_) | Field::Avg(_))
+        {
+            return Some(vec![lengths(plan, batches, jobs, ids, *c)]);
+        }
+        // Small domains fit in worker-private arrays. Merge disjoint
+        // stripes of the arrays, preserving first-row tie breaking.
+        let counts = pool::collect_parallel(threads, |t| {
+            let mut bins = vec![Bin::default(); ids.len];
+            for job in jobs[t..].iter().step_by(threads) {
+                let page = &ids.ids[job.part];
+                for row in job.iter() {
+                    bins[page[row.offset()] as usize].add(row);
+                }
+            }
+            bins
+        });
+        let state: Vec<_> = plan.fields.iter().map(|f| match f {
+            Field::Count => Reduction::Count,
+            Field::Key(_) => Reduction::Key,
+            Field::Distinct(x) => {
+                let other = codes(x, batches).unwrap();
+                Reduction::Distinct(other, FlatGroupTable::with_capacity(0), pairs_by_codes(ids.len, other, jobs, ids))
+            }
+            _ => Reduction::Sum(sums(f.input().unwrap(), ids, jobs, batches)),
+        }).collect();
+        if !active.is_empty() {
+            let mut bins = vec![Bin::default(); ids.len];
+            for partial in counts {
+                for (b, p) in bins.iter_mut().zip(partial) {
+                    b.merge(p);
+                }
+            }
+            return Some(vec![finish(plan, batches, &bins, &state)]);
+        }
+        return Some(pool::map_chunks(ids.len, 128, 4096, threads, |range| {
+            let mut bins = vec![Bin::default(); range.len()];
+            for partial in &counts {
+                for (b, p) in bins.iter_mut().zip(&partial[range.clone()]) {
+                    b.merge(*p);
+                }
+            }
+            finish(plan, batches, &bins, &state)
+        }));
+    }
+
+    // Carry the local ID with the row. Re-reading codes from scattered
+    // rows during reduction would evict the direct-address array.
+    let slots = n.div_ceil(65_536).clamp(1, 256).next_power_of_two().min(ids.len.next_power_of_two());
+    let shift = slots.trailing_zeros();
+    let parts = pool::collect_parallel(jobs.len(), |i| {
+        let job = &jobs[i];
+        let page = &ids.ids[job.part];
+        let size = job.range.len().div_ceil(slots);
+        let mut parts: Vec<Vec<(Row, u32)>> = (0..slots).map(|_| Vec::with_capacity(size + size / 8)).collect();
+        for row in job.iter() {
+            let k = page[row.offset()] as usize;
+            parts[k & (slots - 1)].push((row, (k >> shift) as u32));
+        }
+        parts
+    });
+    let len = ids.len.div_ceil(slots);
+    Some(pool::collect_parallel(slots, |slot| {
+        let mut bins = vec![Bin::default(); len];
+        let mut state: Vec<_> = plan.fields.iter().map(|f| match f {
+            Field::Count => Reduction::Count,
+            Field::Key(_) => Reduction::Key,
+            Field::Distinct(x) => Reduction::Distinct(codes(x, batches).unwrap(),
+                FlatGroupTable::with_capacity((n / slots / 8).clamp(64, 65_536)), vec![0; len]),
+            _ => Reduction::Sum(vec![0; len]),
+        }).collect();
+        for page in &parts {
+            for &(row, id) in &page[slot] {
+                let id = id as usize;
+                bins[id].add(row);
+                for &(i, x) in &active {
+                    match &mut state[i] {
+                        Reduction::Sum(sums) => sums[id] += x.at(batches, row).number(),
+                        Reduction::Distinct(other, seen, counts) => {
+                            let value = other.ids[row.part()][row.offset()];
+                            let key = (id as u64) << 32 | u64::from(value);
+                            counts[id] += u32::from(seen.insert_or_get(key).1);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        finish(plan, batches, &bins, &state)
+    }))
+}

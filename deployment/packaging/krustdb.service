@@ -1,0 +1,21 @@
+[Unit]
+Description=KrustDB single-writer service
+After=local-fs.target
+RequiresMountsFor=/var/lib/krustdb
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=krustdb
+StateDirectory=krustdb
+WorkingDirectory=/var/lib/krustdb
+ExecStart=/usr/local/bin/krustdb -L store.log -p 5010
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

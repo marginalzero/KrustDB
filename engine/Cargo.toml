@@ -1,0 +1,58 @@
+[package]
+name = "krustdb-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "krustdb"
+path = "src/bin/krustdb.rs"
+
+[features]
+default = []
+sql = []
+
+[dependencies]
+# Block codecs of q's compressed files: zlib through the C library, so its
+# output matches q's byte for byte, and the reference LZ4 and Zstandard.
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+snap = "1"
+lz4 = "1"
+zstd = "0.14"
+# Encrypted files and key files: AES-256-CBC, HMAC-SHA256, PBKDF2.
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+hmac = "0.13"
+pbkdf2 = "0.13"
+sha2 = "0.11"
+getrandom = "0.4"
+zeroize = "1"
+subtle = "2"
+# NaCl-compatible boxes and signatures.
+crypto_box = "0.9"
+ed25519-dalek = "3"
+# `md5` and `.Q.sha1`.
+md-5 = "0.11"
+sha1 = "0.11"
+tokio = { version = "1", features = ["net", "io-util", "time", "rt-multi-thread", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2"
+httparse = "1"
+memchr = "2.8"
+tungstenite = "0.28"
+base64 = "0.22"
+libloading = "0.8"
+dns-lookup = "2"
+curl = "0.4"
+x509-parser = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Wdk_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+[dev-dependencies]
+fastrand = "2"
+tempfile = "3"

@@ -1,0 +1,56 @@
+# Immutable column archives
+
+Use [the Parquet importer](../tools/pack.py) to store a read-only dataset as q vectors. The optional [native SQL reader](sql.md) can query the resulting directory directly.
+
+## Try a small archive
+
+From the repository root, build the SQL executable and create an isolated Python environment with NumPy and PyArrow. The example uses Python 3.12 or later and a new temporary directory.
+
+```sh
+cargo build --release --locked -p krustdb-engine --features sql --bin krustdb
+work=$(mktemp -d)
+python3 -m venv "$work/venv"
+py="$work/venv/bin/python"
+"$py" -m pip install numpy==2.6.0 pyarrow==27.0.0
+"$py" - "$work/orders.parquet" <<'PY'
+import sys
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+pq.write_table(pa.table({"shop": ["A", "B", "A"], "units": [3, 5, 4]}), sys.argv[1])
+PY
+db="$PWD/target/release/krustdb"
+"$py" tools/pack.py --table orders --out "$work/orders" "$work/orders.parquet"
+echo 'SELECT shop, SUM(units) FROM orders GROUP BY shop ORDER BY shop' | "$db" --column-store "$work/orders"
+```
+
+The totals are 7 units for A and 5 for B. The CLI accepts one SELECT per line and returns a JSON object with column metadata and rows or an error. Exact integer sums are decimal strings. The directory name and table name are independent.
+
+## Index an archive
+
+Stop readers before adding indexes to a complete, trusted archive.
+
+```sh
+"$db" --index-archive "$work/orders"
+```
+
+The builder writes a temporary directory and renames it to `scan/` only after it finishes. It refuses to replace an existing index. The manifest must match the index when the reader opens the archive. Keep the entire directory immutable because the reader does not check every byte of the original columns at open time.
+
+For a new archive, `--index-with` builds the index before publication. The importer uses smaller compression blocks for point reads and sorts large local dictionaries to group common prefixes. It remaps their IDs to preserve input row order.
+
+```sh
+"$py" tools/pack.py --index-with "$db" --table orders --out "$work/indexed" "$work/orders.parquet"
+echo 'SELECT COUNT(DISTINCT shop) FROM orders' | "$db" --column-store "$work/indexed"
+```
+
+Indexes cost additional space and import time. Range bounds skip partitions that cannot match. Equality codes support grouping and distinct counts across partitions. Ordering uses the original values. Substring filters rule out blocks where a sequence is absent and check possible matches against the original bytes. No query results are stored.
+
+## Format and limits
+
+The importer accepts non-null integers fitting a signed 64-bit value and UTF-8 text or binary columns. Supply matching schemas across input files and unique ASCII identifiers, ignoring case. Use a fresh output directory. The format supports up to 4,096 columns and 4,096 nonempty partitions of up to one million rows each.
+
+A `columns` manifest records the format, table name, partition row counts and field names and types. Each numbered partition stores a q vector per column. Numeric values use unsigned bytes or signed 16-, 32- or 64-bit integers. Dictionary-encoded strings use an ID vector, `.off` offsets and `.str` bytes. All integer bit patterns represent values, even where a standalone q reader might interpret a sentinel.
+
+The [archive planner](../engine/src/sql/archive/plan.rs) handles single-table projections, filters, grouping, aggregates, ordering and pagination. It has no joins, updates or disk spill. `octet_length` measures bytes. `minute_of_hour` and `minute_start` use signed Unix seconds in UTC. `url_host` extracts hosts from supported HTTP or HTTPS URLs with a path, leaving unmatched strings unchanged.
+
+The default decoded-input cache is 512 MiB per handle. Set `KRUSTDB_COLUMN_CACHE_BYTES=0` to disable retention. This budget excludes active query data, intermediate results and output. Set `KRUSTDB_THREADS` to control parallelism. Rust callers can use `krustdb_engine::sql::archive::Archive::open(path, cache_bytes)`, `query(sql)`, `cached_bytes()` and `clear()`.
