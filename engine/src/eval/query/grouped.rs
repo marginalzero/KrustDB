@@ -230,7 +230,7 @@ pub(in crate::eval) enum GroupAgg<'a> {
     WsumLongLong(&'a [i64], &'a [i64]),
     VarFloat(&'a [f64], bool, bool),
     VarLong(&'a [i64], bool, bool),
-    MedFloat(&'a [f64]),
+    MedFloat(&'a [f64], bool),
     CorLongLong(&'a [i64], &'a [i64], bool),
     CorFloatFloat(&'a [f64], &'a [f64], bool),
     CountDistinctLong(&'a [i64]),
@@ -347,7 +347,7 @@ impl AggBuf {
             | GroupAgg::AvgFloat(_) | GroupAgg::AvgLong(_) | GroupAgg::WsumLongLong(..) => size_of::<FloatSums<1>>(),
             GroupAgg::WavgLongFloat(..) | GroupAgg::WavgLongLong(..) => size_of::<FloatSums<2>>(),
             GroupAgg::VarFloat(..) | GroupAgg::VarLong(..) => size_of::<VarState>(),
-            GroupAgg::MedFloat(_) => size_of::<Vec<f64>>(),
+            GroupAgg::MedFloat(..) => size_of::<Vec<f64>>(),
             GroupAgg::CorLongLong(..) | GroupAgg::CorFloatFloat(..) => size_of::<CorState>(),
             GroupAgg::CountDistinctLong(_)
             | GroupAgg::CountDistinctInt(_)
@@ -374,7 +374,7 @@ impl AggBuf {
             GroupAgg::VarFloat(_, sample, sqrt) | GroupAgg::VarLong(_, sample, sqrt) => {
                 Self::Var(vec![VarState::default(); size], *sample, *sqrt)
             }
-            GroupAgg::MedFloat(_) => Self::MedFloat(vec![Vec::new(); size]),
+            GroupAgg::MedFloat(..) => Self::MedFloat(vec![Vec::new(); size]),
             GroupAgg::CorLongLong(_, _, sq) | GroupAgg::CorFloatFloat(_, _, sq) => {
                 Self::Cor(vec![CorState::default(); size], *sq)
             }
@@ -617,10 +617,10 @@ impl AggBuf {
                     }
                 }
             }
-            (Self::MedFloat(out), GroupAgg::MedFloat(xs)) => {
+            (Self::MedFloat(out), GroupAgg::MedFloat(xs, skip_nulls)) => {
                 let slice = &xs[base..base + gids.len()];
                 for (&g, &f) in gids.iter().zip(slice) {
-                    out[g as usize].push(f);
+                    if !skip_nulls || !f.is_nan() { out[g as usize].push(f); }
                 }
             }
             (Self::Cor(out, _), GroupAgg::CorLongLong(xs, ys, _)) => {
@@ -845,9 +845,10 @@ impl AggBuf {
                     out[g as usize].push(num::as_float(xs[r], i64::MIN, i64::MAX));
                 }
             }
-            (Self::MedFloat(out), GroupAgg::MedFloat(xs)) => {
+            (Self::MedFloat(out), GroupAgg::MedFloat(xs, skip_nulls)) => {
                 for (&g, &r) in gids.iter().zip(rows) {
-                    out[g as usize].push(xs[r]);
+                    let f = xs[r];
+                    if !skip_nulls || !f.is_nan() { out[g as usize].push(f); }
                 }
             }
             (Self::Cor(out, _), GroupAgg::CorLongLong(xs, ys, _)) => {
@@ -2982,10 +2983,26 @@ impl Database {
                     _ => None,
                 }
             }
-            (Builtin::Med, [arg]) => match find_col(arg)? {
-                Column::Floats(xs) => Some(GroupAgg::MedFloat(xs)),
-                _ => None,
-            },
+            (Builtin::Med, [arg]) => {
+                if let Some(Column::Floats(xs)) = find_col(arg) {
+                    return Some(GroupAgg::MedFloat(xs, false));
+                }
+                // For `med x where not null x`, omit nulls only from this
+                // aggregate. Keep the group even when every value is null.
+                let Expr::Apply(input, indices) = &arg.expr else { return None; };
+                let [selection] = indices.as_slice() else { return None; };
+                let mut node = selection;
+                for expected in [Builtin::Where, Builtin::Not, Builtin::Null] {
+                    let Expr::Apply(function, operands) = &node.expr else { return None; };
+                    if self.resolve_unshadowed_builtin(session, function, schema)? != expected { return None; }
+                    let [operand] = operands.as_slice() else { return None; };
+                    node = operand;
+                }
+                let col = find_col(input)?;
+                if !std::ptr::eq(col, find_col(node)?) { return None; }
+                let Column::Floats(xs) = col else { return None; };
+                Some(GroupAgg::MedFloat(xs, true))
+            }
             (Builtin::Cor, [lhs, rhs]) => match (find_col(lhs)?, find_col(rhs)?) {
                 (Column::Longs(a), Column::Longs(b)) => Some(GroupAgg::CorLongLong(a, b, false)),
                 (Column::Floats(a), Column::Floats(b)) => Some(GroupAgg::CorFloatFloat(a, b, false)),

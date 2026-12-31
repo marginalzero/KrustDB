@@ -45,6 +45,21 @@ fn err_kind(db: &mut Database, s: &mut Session, src: &str) -> ErrorKind {
 }
 
 #[test]
+fn grouped_median_omits_nulls_only_for_its_own_explicit_mask() {
+    let (mut db, mut s) = fresh();
+    eval(&mut db, &mut s, "t:([]g:0 0 0 1 1 1 2 2;x:0n 6 2 0n 0n 0n 0n 7;y:1 0n 3 3 4 5 0n 0n)");
+    same(&mut db, &mut s,
+        "0!select m:med x where not null x,o:med x,c:count i by g from t",
+        "([]g:`s#0 1 2;m:4 0n 7;o:2 0n 0n;c:3 3 2)");
+    same(&mut db, &mut s,
+        "0!select m:med x where not null x,o:med x,c:count i by g from t where y>0",
+        "([]g:`s#0 1;m:2 0n;o:0n 0n;c:2 3)");
+    same(&mut db, &mut s,
+        "0!select b:med x where not null y by g from t",
+        "([]g:`s#0 1 2;b:0n 0n 0n)");
+}
+
+#[test]
 fn computed_means_preserve_integer_arithmetic_and_filtered_float_order() {
     let (mut db, mut s) = fresh();
     eval(&mut db, &mut s, "n:til 262147;a:3+n mod 51;b:1+n mod 13;c:9089123456789+n mod 804;d:4+n mod 19");
