@@ -18,34 +18,36 @@ fn unify<K: Eq + Hash>(sizes: &[usize], key: impl Fn(usize, usize) -> K + Sync) 
     let n: usize = sizes.iter().sum();
     let slots = n.div_ceil(32_768).clamp(1, 512).next_power_of_two();
     let pages = pool::collect_parallel(sizes.len(), |p| {
-        let mut buckets: Vec<Vec<(u64, u32)>> = (0..slots)
+        // The low bits already select the partition. Keep a 32-bit tag
+        // beside the row ID. A tag hit always compares the original keys.
+        let mut buckets: Vec<Vec<(u32, u32)>> = (0..slots)
             .map(|_| Vec::with_capacity(sizes[p] / slots)).collect();
         for i in 0..sizes[p] {
             let hash = mix64(FastBuildHasher.hash_one(key(p, i)));
-            buckets[hash as usize & (slots - 1)].push((hash, i as u32));
+            buckets[hash as usize & (slots - 1)].push(((hash >> 16) as u32, i as u32));
         }
         buckets
     });
     let mapped = pool::collect_parallel(slots, |slot| {
         let size: usize = pages.iter().map(|p| p[slot].len()).sum();
         let mut table = vec![u32::MAX; (2 * size).max(8).next_power_of_two()];
-        let mut reps: Vec<(u64, usize, u32)> = Vec::with_capacity(size);
+        let mut reps: Vec<(u32, u32, u32)> = Vec::with_capacity(size);
         let mut ids = Vec::with_capacity(size);
         let mut starts = Vec::with_capacity(sizes.len());
         for (p, page) in pages.iter().enumerate() {
             starts.push(ids.len());
             for &(hash, i) in &page[slot] {
-                let mut pos = (hash >> 16) as usize & (table.len() - 1);
+                let mut pos = hash as usize & (table.len() - 1);
                 loop {
                     let id = table[pos];
                     if id == u32::MAX {
                         table[pos] = reps.len() as u32;
                         ids.push(table[pos]);
-                        reps.push((hash, p, i));
+                        reps.push((hash, p as u32, i));
                         break;
                     }
                     let (h, q, j) = reps[id as usize];
-                    if h == hash && key(p, i as usize) == key(q, j as usize) {
+                    if h == hash && key(p, i as usize) == key(q as usize, j as usize) {
                         ids.push(id);
                         break;
                     }
@@ -156,14 +158,18 @@ impl Codes {
             let (keys, ids) = local.into_iter().next().unwrap();
             return Some(Self { ids: vec![ids], len: keys.len(), empty: None });
         }
-        let (keys, pages): (Vec<_>, Vec<_>) = local.into_iter().unzip();
+        let (keys, mut pages): (Vec<_>, Vec<_>) = local.into_iter().unzip();
         let sizes: Vec<_> = keys.iter().map(Vec::len).collect();
         let (maps, len) = unify(&sizes, |p, i| keys[p][i]);
-        let ids = pool::collect_parallel(pages.len(), |p| {
-            let map = &maps[p];
-            pages[p].iter().map(|&id| map[id as usize]).collect()
+        drop(keys);
+        // Local IDs are private until publication. Reuse their buffers
+        // instead of allocating a second row-sized vector for every page.
+        pool::for_each_chunk_mut(&mut pages, pool::query_threads(0), |start, chunk| {
+            for (ids, map) in chunk.iter_mut().zip(&maps[start..]) {
+                for id in ids { *id = map[*id as usize]; }
+            }
         });
-        Some(Self { ids, len, empty: None })
+        Some(Self { ids: pages, len, empty: None })
     }
 }
 
@@ -201,5 +207,27 @@ impl Archive {
             codes
         };
         for b in batches { b.codes[col] = Some(codes.clone()); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{Hash, Hasher};
+
+    #[test]
+    fn equal_tags_still_check_spelling_across_dictionaries() {
+        #[derive(PartialEq, Eq)]
+        struct Key(&'static str);
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, h: &mut H) { h.write_u8(1); }
+        }
+        let words = [["tea", "cat", "猫", ""], ["猫", "tea", "new", "cat"], ["", "", "new", "tea"]];
+        let (maps, len) = super::unify(&[4, 4, 4], |p, i| Key(words[p][i]));
+        assert_eq!(len, 5);
+        for a in 0..12 {
+            for b in 0..12 {
+                assert_eq!(maps[a / 4][a % 4] == maps[b / 4][b % 4], words[a / 4][a % 4] == words[b / 4][b % 4]);
+            }
+        }
     }
 }
