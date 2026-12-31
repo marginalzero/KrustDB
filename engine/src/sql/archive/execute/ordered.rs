@@ -97,16 +97,18 @@ fn sorted_text(
         let page = batches[p].page(col);
         let dict = page.text.as_ref().unwrap();
         let first = u32::from(nonempty && dict.offsets[1] == 0);
-        let order = |id: u32| if desc { !id } else { id };
+        let last = (dict.len() - 1) as u32;
         let mut best = Vec::with_capacity(cap * 2);
-        let mut cutoff = None;
+        // Both directions map eligible IDs into [0, len - first).
+        // Excluded empty values rank outside it. A later equal ID
+        // loses the row-order tie, so the same test covers both cases.
+        let mut cutoff = dict.len() as u32 - first;
         let mut push = |i: usize, id: u32| {
-            if id < first { return; }
-            let rank = order(id);
-            if cutoff.is_some_and(|worst| rank >= worst) { return; }
+            let rank = if desc { last - id } else { id.wrapping_sub(first) };
+            if rank >= cutoff { return; }
             best.push((rank, Row::new(p, i as u32)));
             if best.len() == 2 * cap {
-                cutoff = Some(best.select_nth_unstable(cap - 1).1.0);
+                cutoff = best.select_nth_unstable(cap - 1).1.0;
                 best.truncate(cap);
             }
         };
@@ -126,7 +128,9 @@ fn sorted_text(
         let projection = if best.is_empty() || dict.bytes.is_some() {
             None
         } else {
-            let mut ids: Vec<_> = best.iter().map(|&(rank, _)| order(rank) as usize).collect();
+            let mut ids: Vec<_> = best.iter().map(|&(rank, _)| {
+                (if desc { last - rank } else { rank + first }) as usize
+            }).collect();
             if desc { ids.reverse(); }
             ids.dedup();
             Some(store.project_dictionary(p, col, page, &ids)?)
