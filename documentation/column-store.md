@@ -53,6 +53,8 @@ For clustered integer columns that fit in a signed 32-bit value, the index build
 
 The substring index marks the first and last blocks of any dictionary value that spans multiple blocks. A missing trigram at either end rules out the value before the reader fetches further blocks. Positive candidates still require a comparison with the original bytes. Older indexes retain their original first-block checks.
 
+An equality index records whether every ID in its domain actually occurs. An unfiltered distinct count can use the domain size after validating the complete ID stream. Partial reads, filters, unused dictionary entries and gaps in an integer range still require counting the IDs that occur. Older indexes use the existing scan.
+
 ## Format and limits
 
 The importer accepts non-null integers fitting a signed 64-bit value and UTF-8 text or binary columns. Supply matching schemas across input files and unique ASCII identifiers, ignoring case. Use a fresh output directory. The format supports up to 4,096 columns and 4,096 nonempty partitions of up to one million rows each.

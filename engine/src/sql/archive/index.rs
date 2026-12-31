@@ -15,6 +15,7 @@ pub(super) const SORTED_TEXT: u8 = 8;
 pub(super) const RUNS: u8 = 16;
 pub(super) const CLUSTERED: u8 = 32;
 pub(super) const GRAM_ENDS: u8 = 64;
+const DENSE_IDS: u8 = 128;
 
 pub(super) struct Index {
     pub(super) columns: Vec<u8>,
@@ -159,6 +160,7 @@ impl Archive {
                 fs::remove_file(path).map_err(|e| e.to_string())?;
             } else {
                 *entry |= IDS;
+                if codes.covers_domain() { *entry |= DENSE_IDS; }
             }
         }
         entries.extend_from_slice(&ranges);
@@ -269,7 +271,8 @@ impl Archive {
                 codes.clone()
             } else {
                 let path = self.root.join("scan").join(c.to_string());
-                let codes = Arc::new(Codes::read(&path, c, &self.rows, &needed).map_err(|e| format!("{}: {e}", path.display()))?);
+                let dense_domain = self.index.as_ref().is_some_and(|i| i.columns[c] & DENSE_IDS != 0);
+                let codes = Arc::new(Codes::read(&path, c, &self.rows, &needed, dense_domain).map_err(|e| format!("{}: {e}", path.display()))?);
                 self.cache_codes(c, &codes);
                 codes
             };
@@ -414,7 +417,7 @@ impl Codes {
         write_frames(path, b"IDS1", col, self.len as u32, self.empty.unwrap_or(u32::MAX), data)
     }
 
-    fn read(path: &Path, col: usize, rows: &[usize], needed: &[bool]) -> io::Result<Self> {
+    fn read(path: &Path, col: usize, rows: &[usize], needed: &[bool], dense_domain: bool) -> io::Result<Self> {
         let decode_frame = |frame: &[u8], count: usize, len: usize| -> io::Result<Vec<u32>> {
             let mut ids = vec![0u32; count];
             let n = std::mem::size_of_val(ids.as_slice());
@@ -442,7 +445,7 @@ impl Codes {
             }).into_iter().collect::<io::Result<Vec<_>>>()?;
             let mut ids = vec![Vec::new(); rows.len()];
             for (part, data) in wanted.into_iter().zip(decoded) { ids[part] = data; }
-            return Ok(Self { ids, len, empty });
+            return Ok(Self { ids, len, empty, dense_domain: false });
         }
         let mut fs = RealFs::scan();
         let file = fs.map(path)?;
@@ -455,6 +458,6 @@ impl Codes {
         let ids = pool::collect_parallel(rows.len(), |i| {
             decode_frame(frames[i], rows[i], len)
         }).into_iter().collect::<io::Result<Vec<_>>>()?;
-        Ok(Self { ids, len, empty })
+        Ok(Self { ids, len, empty, dense_domain })
     }
 }

@@ -9,6 +9,7 @@ pub(super) struct Codes {
     pub(super) ids: Vec<Vec<u32>>,
     pub(super) len: usize,
     pub(super) empty: Option<u32>,
+    pub(super) dense_domain: bool,
 }
 
 /// Translate partition-local dictionaries without sharing a mutable table
@@ -84,6 +85,21 @@ fn map_codes(values: &Numbers, mut id: impl FnMut(i64) -> u32) -> Vec<u32> {
 }
 
 impl Codes {
+    // An integer range can contain holes and a dictionary can contain
+    // unused spellings. Certify a dense domain only from actual row IDs.
+    pub(super) fn covers_domain(&self) -> bool {
+        if self.dense_domain { return true; }
+        let mut bits = vec![0u64; self.len.div_ceil(64)];
+        if !self.len.is_multiple_of(64) {
+            *bits.last_mut().unwrap() |= u64::MAX << (self.len % 64);
+        }
+        for page in &self.ids {
+            for &id in page { bits[id as usize / 64] |= 1u64 << (id % 64); }
+            if bits.iter().all(|&word| word == u64::MAX) { return true; }
+        }
+        false
+    }
+
     pub(super) fn size(&self) -> usize {
         self.ids.iter().map(|x| 4 * x.capacity()).sum()
     }
@@ -104,7 +120,7 @@ impl Codes {
             let page = batches[i].page(col);
             (0..batches[i].len).map(|j| maps[i][page.values.get(j) as usize]).collect()
         });
-        Self { ids, len, empty }
+        Self { ids, len, empty, dense_domain: false }
     }
 
     // Once the local dictionaries agree, release their bytes before
@@ -121,7 +137,7 @@ impl Codes {
                 *map = (0..*rows).map(|i| map[ids.get(i) as usize]).collect();
             }
         });
-        Self { ids: pages.into_iter().map(|(_, _, ids)| ids).collect(), len, empty }
+        Self { ids: pages.into_iter().map(|(_, _, ids)| ids).collect(), len, empty, dense_domain: false }
     }
 
     pub(super) fn integers(batches: &[Batch], col: usize) -> Option<Self> {
@@ -136,7 +152,7 @@ impl Codes {
             let ids = pool::collect_parallel(batches.len(), |p| {
                 map_codes(&batches[p].page(col).values, |v| (v - lo) as u32)
             });
-            return Some(Self { ids, len: (hi - lo) as usize + 1, empty: None });
+            return Some(Self { ids, len: (hi - lo) as usize + 1, empty: None, dense_domain: false });
         }
         // Keep nearly unique wide keys in their native representation.
         // This is only a cost estimate. Every encoded key is compared in full.
@@ -184,7 +200,7 @@ impl Codes {
     fn merge_integers(local: Vec<(Vec<u64>, Vec<u32>)>) -> Self {
         if local.len() == 1 {
             let (keys, ids) = local.into_iter().next().unwrap();
-            return Self { ids: vec![ids], len: keys.len(), empty: None };
+            return Self { ids: vec![ids], len: keys.len(), empty: None, dense_domain: true };
         }
         let (keys, mut pages): (Vec<_>, Vec<_>) = local.into_iter().unzip();
         let sizes: Vec<_> = keys.iter().map(Vec::len).collect();
@@ -197,7 +213,8 @@ impl Codes {
                 for id in ids { *id = map[*id as usize]; }
             }
         });
-        Self { ids: pages, len, empty: None }
+        // Each key in the merged maps was inserted by a source row.
+        Self { ids: pages, len, empty: None, dense_domain: true }
     }
 }
 

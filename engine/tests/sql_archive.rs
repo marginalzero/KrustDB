@@ -1752,3 +1752,48 @@ fn unordered_groups_can_prune_secondary_pages_from_a_single_cached_key() {
     db.clear();
     assert_eq!(db.query(later).unwrap(), next);
 }
+
+#[test]
+fn distinct_counts_require_a_fully_used_domain_and_the_complete_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"),
+        "KrustColumns1 labels\n40000 40000\nkeynum long\ngapped long\nword text\nunused text\np long\n"
+    ).unwrap();
+    for part in 0..2 {
+        let path = root.join(part.to_string());
+        fs::create_dir(&path).unwrap();
+        // All 65 IDs occur across both partitions, but each partition
+        // uses only a subset. The next integer range contains holes.
+        vector(&path, "0", Column::Ints((0..40_000).map(|i| (i % 33) + part * 32).collect()));
+        vector(&path, "1", Column::Ints((0..40_000).map(|i| (i % 2) * 65).collect()));
+        vector(&path, "2", Column::Bytes(vec![part as u8; 40_000].into()));
+        vector(&path, "2.off", Column::Ints(vec![0, 1, 2].into()));
+        vector(&path, "2.str", Column::Bytes(b"ab".to_vec().into()));
+        vector(&path, "3", Column::Bytes((0..40_000).map(|i| (i % 2) as u8).collect()));
+        vector(&path, "3.off", Column::Ints(vec![0, 1, 2, 3].into()));
+        vector(&path, "3.str", Column::Bytes(b"xxy".to_vec().into()));
+        vector(&path, "4", Column::Ints(vec![part; 40_000].into()));
+    }
+    let q = "SELECT COUNT(DISTINCT keynum),COUNT(DISTINCT gapped),COUNT(DISTINCT word),COUNT(DISTINCT unused) FROM labels";
+    let all = vec![vec![N(65), N(2), N(2), N(1)]];
+    let part = vec![vec![N(33), N(2), N(1), N(1)]];
+    for indexed in [false, true] {
+        if indexed {
+            Archive::build_index(root).unwrap();
+            let index = fs::read(root.join("scan/index")).unwrap();
+            let cols = &index[b"KrustIndex1\n".len()..][..4];
+            assert_eq!(cols.iter().map(|&b| b & 128 != 0).collect::<Vec<_>>(), [true, false, true, false]);
+        }
+        for capacity in [0, 500_000, 16 << 20] {
+            let mut db = Archive::open(root, capacity).unwrap();
+            assert_eq!(db.query(&format!("{q} WHERE p = 1")).unwrap().rows, part);
+            assert_eq!(db.query(q).unwrap().rows, all);
+            assert_eq!(db.query(&format!("{q} WHERE p = 0")).unwrap().rows, part);
+            assert_eq!(db.query(&format!("{q} WHERE p = 9")).unwrap().rows, vec![vec![N(0); 4]]);
+            assert_eq!(db.query(q).unwrap().rows, all);
+            db.clear();
+            assert_eq!(db.query(q).unwrap().rows, all);
+        }
+    }
+}

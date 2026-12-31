@@ -842,7 +842,19 @@ fn aggregate(store: &Archive, plan: &Plan, batches: &[Batch], jobs: &[Work]) -> 
                     None => SqlValue::Null,
                 }
             }
-            Field::Distinct(x) => SqlValue::BigInt(distinct(x, batches, jobs)),
+            Field::Distinct(x) => {
+                // With every source row present, a dense dictionary's
+                // full domain is exactly the set of distinct inputs.
+                // Filtered or partial domains still require a reduction.
+                let count = if plan.filters.is_empty() && let Some(ids) = codes(x, batches)
+                    && ids.dense_domain && n == store.rows.iter().sum::<usize>()
+                {
+                    ids.len as i64
+                } else {
+                    distinct(x, batches, jobs)
+                };
+                SqlValue::BigInt(count)
+            }
             Field::Key(Scalar::Literal(v)) => SqlValue::BigInt(*v),
             _ => unreachable!(),
         };
