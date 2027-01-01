@@ -682,6 +682,39 @@ fn numeric_windows_never_supply_unread_rows_to_later_queries() {
 }
 
 #[test]
+fn narrow_windows_keep_signed_values_and_reopen_disjoint_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 180_017;
+    fs::write(root.join("columns"), format!("KrustColumns1 samples\n{n} {n}\nzone long\ndepth long\n")).unwrap();
+    for p in 0..2 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let zones = (0..n).map(|i| (p * 5 + i / 40_000) as u8).collect();
+        let depths = (0..n).map(|i| (i % 53_000 - 30_000) as i16).collect();
+        vector(&path, "0", Column::Bytes(zones));
+        vector(&path, "1", Column::Shorts(depths));
+    }
+    let cases = [
+        "SELECT COUNT(*),SUM(depth) FROM samples WHERE zone = 3",
+        "SELECT MIN(depth),MAX(depth) FROM samples WHERE zone = 0",
+        "SELECT SUM(depth) FROM samples WHERE zone = 2 AND depth < 0",
+        "SELECT COUNT(DISTINCT depth) FROM samples WHERE zone = 4",
+        "SELECT COUNT(DISTINCT depth),SUM(depth) FROM samples",
+    ];
+    let mut db = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = cases.iter().map(|q| db.query(q).unwrap()).collect();
+    Archive::build_index(root).unwrap();
+    for budget in [0, 8 << 20] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for (q, answer) in cases.iter().zip(&expected) {
+            assert_eq!(&db.query(q).unwrap(), answer);
+            assert!(db.cached_bytes() <= budget);
+        }
+    }
+}
+
+#[test]
 fn filtered_order_expands_past_empty_end_partitions_and_reuses_full_projections() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

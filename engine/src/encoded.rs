@@ -483,6 +483,29 @@ impl Directory {
         block.codec.decode(payload, self.expected(index))
     }
 
+    // Decode consecutive plain blocks into their final positions. Both
+    // callers check the frame codecs and the physical input range first.
+    fn column_blocks(&self, first: usize, origin: u64, input: &[u8], target: &mut [u8]) -> io::Result<()> {
+        let mut decoder = (self.options.codec == Codec::Zstd).then(zstd::bulk::Decompressor::new)
+            .transpose().map_err(|_| defect(Defect::Block))?;
+        for (i, dst) in target.chunks_mut(self.options.block_size()).enumerate() {
+            let block = self.blocks[first + i];
+            let at = (block.offset - origin) as usize;
+            let src = &input[at..at + block.len as usize];
+            if block.codec == Codec::Raw {
+                if src.len() != dst.len() { return Err(defect(Defect::Block)); }
+                dst.copy_from_slice(src);
+            } else {
+                let got = match &mut decoder {
+                    Some(zstd) => zstd.decompress_to_buffer(src, dst),
+                    None => lz4::block::decompress_to_buffer(src, Some(dst.len() as i32), dst),
+                }.map_err(|_| defect(Defect::Block))?;
+                if got != dst.len() { return Err(defect(Defect::Block)); }
+            }
+        }
+        Ok(())
+    }
+
     /// Decode plain Zstandard and LZ4 blocks into the final image. Each
     /// task owns whole blocks of one already pinned mapping. Keep allocation
     /// bounded even if a damaged file advertises a huge logical extent.
@@ -531,26 +554,9 @@ impl Directory {
         // The pool accepts a shared closure. One uncontended lock per task
         // gives it an exclusive slice without raw pointers or a second copy.
         let pieces: Vec<_> = output.chunks_mut(step * size).map(Mutex::new).collect();
-        let parts = crate::pool::collect_parallel(pieces.len(), |task| -> io::Result<()> {
-            let mut decoder = (self.options.codec == Codec::Zstd).then(zstd::bulk::Decompressor::new)
-                .transpose().map_err(|_| defect(Defect::Block))?;
+        let parts = crate::pool::collect_parallel(pieces.len(), |task| {
             let mut target = lock(&pieces[task]);
-            for (i, dst) in target.chunks_mut(size).enumerate() {
-                let block = self.blocks[task * step + i];
-                let at = block.offset as usize;
-                let src = &bytes[at..at + block.len as usize];
-                if block.codec == Codec::Raw {
-                    if src.len() != dst.len() { return Err(defect(Defect::Block)); }
-                    dst.copy_from_slice(src);
-                } else {
-                    let got = match &mut decoder {
-                        Some(zstd) => zstd.decompress_to_buffer(src, dst),
-                        None => lz4::block::decompress_to_buffer(src, Some(dst.len() as i32), dst),
-                    }.map_err(|_| defect(Defect::Block))?;
-                    if got != dst.len() { return Err(defect(Defect::Block)); }
-                }
-            }
-            Ok(())
+            self.column_blocks(task * step, 0, bytes, &mut target)
         });
         for part in parts {
             part?;
@@ -880,6 +886,39 @@ impl LogicalContents {
 
     fn version(&self, fs: &mut dyn FileSystem, fd: Fd) -> io::Result<u64> {
         self.archive_version.map_or_else(|| fs.version(fd), Ok)
+    }
+
+    /// Read a contiguous numeric window with one physical request. Callers
+    /// restrict access to the requested rows and charge the full allocation.
+    #[cfg(feature = "sql")]
+    pub(crate) fn read_window(
+        &self, fs: &mut dyn FileSystem, fd: Fd, span: std::ops::Range<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some(dir) = &self.directory else { return Ok(None); };
+        if span.is_empty() || span.end as u64 > self.len { return Err(defect(Defect::Truncated)); }
+        if dir.options.encrypt || !matches!(dir.options.codec, Codec::Zstd | Codec::Lz4)
+            || self.len > 16 << 20
+        {
+            return Ok(None);
+        }
+        let size = dir.options.block_size();
+        let first = span.start / size;
+        let end = span.end.div_ceil(size);
+        let chosen = &dir.blocks[first..end];
+        if chosen.len() < 2 || chosen.iter().any(|b| b.encrypted || (b.codec != Codec::Raw && b.codec != dir.options.codec)) {
+            return Ok(None);
+        }
+        let origin = chosen[0].offset;
+        let last = chosen.last().unwrap();
+        let length = last.offset + u64::from(last.len) - origin;
+        if length > 16 << 20 || !crate::memory::fits_scratch((self.len + length) as usize) {
+            return Ok(None);
+        }
+        let raw = read_exact_at(fs, fd, origin, length as usize)?;
+        let mut image = vec![0; self.len as usize];
+        let stop = (end * size).min(image.len());
+        dir.column_blocks(first, origin, &raw, &mut image[first * size..stop])?;
+        Ok(Some(image))
     }
 
     /// Read one immutable archive cache unit. When the physical and
@@ -1219,6 +1258,38 @@ pub fn gunzip(data: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod column_images {
     use super::*;
+
+    #[cfg(feature = "sql")]
+    #[test]
+    fn consecutive_reads_cover_only_intersecting_frames_and_validate_tails() {
+        use crate::fs::{OpenMode, RealFs};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vectors");
+        let unit = 1 << 16;
+        let mut plain = vec![19; 7 * unit + 17];
+        let mut rng = fastrand::Rng::with_seed(158);
+        rng.fill(&mut plain[unit..2 * unit]);
+        rng.fill(&mut plain[4 * unit..5 * unit]);
+        for codec in [Codec::Zstd, Codec::Lz4] {
+            let options = Options { block_log: 16, codec, level: 1, encrypt: false };
+            let bytes = encode(&plain, &options, None).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let mut fs = RealFs::new();
+            let fd = fs.open(&path, OpenMode::Read).unwrap();
+            let view = LogicalContents::open(&mut fs, fd, bytes.len() as u64, None, &mut ReadStats::default()).unwrap();
+            for span in [0..unit + 1, unit + 15..3 * unit, 4 * unit..plain.len(), 0..plain.len()] {
+                let start = span.start / unit * unit;
+                let end = (span.end.div_ceil(unit) * unit).min(plain.len());
+                let window = view.read_window(&mut fs, fd, span).unwrap().unwrap();
+                assert_eq!(&window[start..end], &plain[start..end]);
+                assert!(window[..start].iter().chain(&window[end..]).all(|&b| b == 0));
+            }
+            assert!(view.read_window(&mut fs, fd, unit..unit + 8).unwrap().is_none());
+            assert!(view.read_window(&mut fs, fd, 0..plain.len() + 1).is_err());
+            assert!(view.read_window(&mut fs, fd, 0..0).is_err());
+            fs.close(fd).unwrap();
+        }
+    }
 
     #[test]
     fn serial_zstd_checks_lengths_and_reuses_only_initialized_output() {

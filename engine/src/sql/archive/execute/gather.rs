@@ -98,11 +98,23 @@ impl Page {
         let cache = BlockCache::new(0);
         let mut reader = Vector::new(&cache, path.to_owned());
         reader.rows = Some(rows);
-        let Some(width @ (4 | 8)) = reader.width()? else {
+        let Some(width @ (2 | 4 | 8)) = reader.width()? else {
             return Self::load(path, rows, false, false);
         };
         let start = 16 + window.start * width;
         let len = window.len() * width;
+        if cfg!(target_endian = "little")
+            && let Some((fs, fd, view)) = &mut reader.source
+            && let Some(data) = view.read_window(fs, *fd, start..start + len).map_err(|e| e.to_string())?
+        {
+            let bytes = Arc::new(data);
+            let values = match width {
+                2 => super::Numbers::Short(crate::Items::mapped(bytes, 16, rows)),
+                4 => super::Numbers::Int(crate::Items::mapped(bytes, 16, rows)),
+                _ => super::Numbers::Long(crate::Items::mapped(bytes, 16, rows)),
+            };
+            return Ok(Self { values, text: None, bounds: Some(bounds), blocks: Vec::new(), window: Some(window) });
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some((fs, fd, view)) = &mut reader.source {
             view.prefetch(&cache, fs, *fd, path, std::iter::once(start..start + len))
@@ -118,7 +130,11 @@ impl Page {
                 super::Numbers::$variant(column.into())
             }};
         }
-        let values = if width == 8 { decode!(i64, Long) } else { decode!(i32, Int) };
+        let values = match width {
+            2 => decode!(i16, Short),
+            4 => decode!(i32, Int),
+            _ => decode!(i64, Long),
+        };
         Ok(Self { values, text: None, bounds: Some(bounds), blocks: Vec::new(), window: Some(window) })
     }
 }

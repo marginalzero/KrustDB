@@ -498,7 +498,11 @@ impl Archive {
                 let key = (part, col);
                 let window = selected.and_then(|s| {
                     let index = self.index.as_ref()?;
-                    if self.columns[col].1 || index.columns[col] & index::BLOCKS == 0 { return None; }
+                    if self.columns[col].1 { return None; }
+                    if index.columns[col] & index::BLOCKS == 0 {
+                        let (lo, hi) = index.ranges[col][part];
+                        if self.rows[part] < 131_072 || (lo >= 0 && hi <= 255) { return None; }
+                    }
                     let rows = s[part].as_deref()?;
                     // Filtering retains source order. A later predicate
                     // can only reduce the range, never widen it.
