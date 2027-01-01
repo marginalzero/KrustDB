@@ -116,11 +116,12 @@ pub(super) fn filtered_counts<'a>(
         if live.iter().any(|&p| bounds[p].0 < 0 || bounds[p].1 > 255) { return Ok(None); }
     }
     if live.is_empty() { return Ok(Some(Vec::new())); }
-    if live.len() * 2 >= batches.len()
-        && store.index.as_ref().is_some_and(|i| i.columns[*col] & super::super::index::RUNS != 0)
-        && plan.fields.iter().all(|f| matches!(f, Field::Count) || matches!(f, Field::Key(Scalar::Number(c, 0)) if c == col))
-    {
-        let counts = if store.index.as_ref().unwrap().columns[*col] & super::super::index::EXCEPTIONS != 0 {
+    let supported = live.len() * 2 >= batches.len()
+        && plan.fields.iter().all(|f| matches!(f, Field::Count) || matches!(f, Field::Key(Scalar::Number(c, 0)) if c == col));
+    let learned = if supported { store.byte_runs(*col, &live)? } else { None };
+    let flags = store.index.as_ref().map_or(0, |i| i.columns[*col]);
+    if supported && (learned.is_some() || flags & super::super::index::RUNS != 0) {
+        let counts = if flags & super::super::index::EXCEPTIONS != 0 {
             store.map_exceptions(*col, &live, |part, common, values, implicit| {
                 // The byte key comes from the bin itself. These offsets
                 // are only tie breakers, never used to fetch a row.
@@ -129,7 +130,7 @@ pub(super) fn filtered_counts<'a>(
                 bins
             })?
         } else {
-            let runs = store.read_runs(*col)?;
+            let runs = match learned { Some(runs) => runs, None => store.read_runs(*col)? };
             let chunks = runs.chunks(&live);
             pool::collect_parallel(chunks.len(), |i| {
                 let (part, mut start, data) = chunks[i];

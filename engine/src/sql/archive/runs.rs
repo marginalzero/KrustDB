@@ -332,9 +332,137 @@ impl Archive {
     }
 }
 
+// Record the exclusive ends without testing for any particular value.
+// Compare adjacent bytes in fixed-size groups, emitting only transitions.
+fn byte_transitions(input: &[u8], limit: usize) -> Option<Vec<Run>> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start + 32 < input.len() {
+        let window = &input[start..=start + 32];
+        let mut mask = 0u32;
+        for j in 0..32 { mask |= u32::from(window[j] != window[j + 1]) << j; }
+        while mask != 0 {
+            let at = start + mask.trailing_zeros() as usize;
+            runs.push(Run { end: at as u32 + 1, value: i32::from(input[at]) });
+            mask &= mask - 1;
+        }
+        if runs.len() >= limit { return None; }
+        start += 32;
+    }
+    for i in start..input.len() {
+        if input.get(i + 1) != Some(&input[i]) {
+            runs.push(Run { end: i as u32 + 1, value: i32::from(input[i]) });
+        }
+    }
+    (runs.len() <= limit).then_some(runs)
+}
+
+impl Archive {
+    /// For a highly compressible ordinary byte column, retain the complete
+    /// physical runs instead of a dense page per partition. The file-size
+    /// sample only controls dispatch. Every retained run comes from decoded
+    /// input or a partition known to be constant.
+    pub(super) fn byte_runs(&mut self, col: usize, parts: &[usize]) -> Result<Option<Arc<Runs>>> {
+        if self.index.is_some() || self.constrained || parts.is_empty() { return Ok(None); }
+        if let Some((runs, age)) = self.runs.get_mut(&col) {
+            self.tick = self.tick.wrapping_add(1);
+            *age = self.tick;
+            return Ok(Some(runs.clone()));
+        }
+        let total: usize = self.rows.iter().sum();
+        if total < 262_144 || self.capacity < total / 2 || parts.len() * 2 < self.rows.len()
+            || parts.iter().any(|&p| self.pages.contains_key(&(p, col)))
+        {
+            return Ok(None);
+        }
+        let Some(stats) = &self.statistics else { return Ok(None); };
+        let bounds = &stats[col].ranges;
+        let mut active = vec![false; self.rows.len()];
+        for &p in parts { active[p] = true; }
+        if bounds.iter().enumerate().any(|(p, &(lo, hi))| lo < 0 || hi > 255 || (lo != hi && !active[p])) {
+            return Ok(None);
+        }
+        let path = |p: usize| self.root.join(p.to_string()).join(col.to_string());
+        for i in [0, parts.len() / 2, parts.len() - 1] {
+            let p = parts[i];
+            if !fs::metadata(path(p)).is_ok_and(|m| m.len() <= self.rows[p] as u64 / 32) {
+                return Ok(None);
+            }
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let max_runs = total / 32;
+        let emitted = AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
+        let workers = pool::query_threads(0).min(self.rows.len());
+        let results = pool::collect_parallel(workers, |_| {
+            let mut scratch = Arc::default();
+            let mut found = Vec::new();
+            loop {
+                let p = next.fetch_add(1, Ordering::Relaxed);
+                if p >= self.rows.len() { break; }
+                let rows = self.rows[p];
+                let (lo, hi) = bounds[p];
+                let runs = if lo == hi {
+                    vec![Run { end: rows as u32, value: lo as i32 }]
+                } else {
+                    let Some(limit) = max_runs.checked_sub(emitted.load(Ordering::Relaxed)) else { return Ok(None); };
+                    let file = path(p);
+                    let bytes = match crate::encoded::byte_buffer(&mut RealFs::scan(), &file, rows, &mut scratch)
+                        .map_err(|e| format!("{}: {e}", file.display()))?
+                    {
+                        Some(x) => x,
+                        None => {
+                            let Numbers::Byte(x) = super::Page::numbers(&file, rows)? else { return Ok(None); };
+                            x
+                        }
+                    };
+                    let Some(records) = byte_transitions(&bytes, limit.min(rows.div_ceil(2))) else { return Ok(None); };
+                    records
+                };
+                if emitted.fetch_add(runs.len(), Ordering::Relaxed) + runs.len() > max_runs { return Ok(None); }
+                found.push((p, runs));
+            }
+            Ok::<_, String>(Some(found))
+        });
+        let results = results.into_iter().collect::<Result<Vec<_>>>()?;
+        let Some(chunks) = results.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None); };
+        let mut pages: Vec<_> = chunks.into_iter().flatten().collect();
+        pages.sort_unstable_by_key(|v| v.0);
+        let mut data = Vec::with_capacity(emitted.load(Ordering::Relaxed));
+        let mut offsets = Vec::with_capacity(pages.len() + 1);
+        for (_, part) in pages {
+            offsets.push(data.len());
+            data.extend(part);
+        }
+        offsets.push(data.len());
+        let runs = Arc::new(Runs { data, offsets });
+        self.tick = self.tick.wrapping_add(1);
+        if self.reserve(runs.size()) { self.runs.insert(col, (runs.clone(), self.tick)); }
+        Ok(Some(runs))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_transitions_rebuild_the_column_across_lanes_and_tails() {
+        for n in [1, 31, 32, 33, 64, 65, 66, 1025, 100_007] {
+            for step in [1, 3, 32, 64, 327] {
+                let data: Vec<_> = (0..n).map(|i| ((i / step) % 256) as u8).collect();
+                let runs = byte_transitions(&data, n).unwrap();
+                let mut at = 0;
+                for run in &runs {
+                    assert!(run.end as usize > at);
+                    assert!(data[at..run.end as usize].iter().all(|&b| i32::from(b) == run.value));
+                    at = run.end as usize;
+                }
+                assert_eq!(at, n);
+                assert!(byte_transitions(&data, runs.len() - 1).is_none());
+            }
+        }
+    }
 
     #[test]
     fn sparse_frames_keep_first_occurrences_and_reject_inconsistent_positions() {

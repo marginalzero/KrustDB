@@ -728,7 +728,12 @@ fn prepare(
         let share = store.index.is_none() && !store.constrained
             && plan.keys.iter().any(|k| matches!(k, Scalar::Text(_)))
             && plan.keys.iter().all(|k| matches!(k, Scalar::Text(_) | Scalar::Number(..)))
-            && (plan.keys.len() > 1 || plan.fields.iter().any(|f| matches!(f, Field::Distinct(_))));
+            && (plan.fields.iter().any(|f| matches!(f, Field::Distinct(_))) || plan.keys.iter().any(|key| {
+                // A small integer domain often fits directly beside a
+                // dictionary. Avoid a second encoding pass in that case.
+                matches!(key, Scalar::Number(c, _) if batches.iter().any(|b|
+                    b.pages[*c].as_ref().is_some_and(|page| matches!(page.values, Numbers::Long(_) | Numbers::Int(_)))))
+            }));
         let mut encoded = Vec::new();
         for x in plan.keys.iter().chain(plan.fields.iter().filter_map(|f| {
             if let Field::Distinct(x) = f { Some(x) } else { None }
@@ -1641,14 +1646,15 @@ fn count_only(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
     }
     let use_runs = scan.len() * 2 >= batches.len()
         && store.index.as_ref().is_some_and(|i| i.columns[*c] & super::index::RUNS != 0);
-    if !use_runs { store.fetch(batches, &[*c], &scan)?; }
+    let learned = store.byte_runs(*c, &scan)?;
+    if !use_runs && learned.is_none() { store.fetch(batches, &[*c], &scan)?; }
     let matched: usize = if use_runs && store.index.as_ref().unwrap().columns[*c] & super::index::EXCEPTIONS != 0 {
         store.map_exceptions(*c, &scan, |_, common, values, implicit| {
             let hits = simd::count_cmp_u8(values, *op, *v);
             if compare(*op, i64::from(common), *v) { hits + implicit } else { hits }
         })?.into_iter().sum()
-    } else if use_runs {
-        let runs = store.read_runs(*c)?;
+    } else if use_runs || learned.is_some() {
+        let runs = match learned { Some(runs) => runs, None => store.read_runs(*c)? };
         let chunks = runs.chunks(&scan);
         pool::collect_parallel(chunks.len(), |i| {
             let (_, mut start, data) = chunks[i];

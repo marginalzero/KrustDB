@@ -36,9 +36,24 @@ impl Exceptions {
     fn pack(xs: &[u32], common: u32) -> Self {
         let mut mask = Vec::with_capacity(xs.len().div_ceil(64));
         let mut other = Vec::with_capacity(xs.len() / 8);
-        for chunk in xs.chunks(64) {
+        let (full, tail) = xs.as_chunks::<64>();
+        for chunk in full {
+            let mut lo = 0u32;
+            let mut hi = 0u32;
+            for i in 0..32 {
+                lo |= u32::from(chunk[i] != common) << i;
+                hi |= u32::from(chunk[i + 32] != common) << i;
+            }
+            let mut word = u64::from(lo) | (u64::from(hi) << 32);
+            mask.push(word);
+            while word != 0 {
+                other.push(chunk[word.trailing_zeros() as usize]);
+                word &= word - 1;
+            }
+        }
+        if !tail.is_empty() {
             let mut word = 0u64;
-            for (i, &x) in chunk.iter().enumerate() {
+            for (i, &x) in tail.iter().enumerate() {
                 if x != common {
                     word |= 1u64 << i;
                     other.push(x);

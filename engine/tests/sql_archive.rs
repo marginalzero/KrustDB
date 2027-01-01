@@ -2002,6 +2002,51 @@ fn write_stats(root: &Path, records: &[(i64, i64, i128)]) {
 }
 
 #[test]
+fn ordinary_byte_runs_retain_positions_for_different_filters_and_ties() {
+    use krustdb_engine::encoded::{self, Codec, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 600_013;
+    fs::write(root.join("columns"), format!("KrustColumns1 series\n{n} {n} 19\nflag long\n")).unwrap();
+    let mut stats = Vec::new();
+    for (p, rows) in [n, n, 19].into_iter().enumerate() {
+        let folder = root.join(p.to_string());
+        fs::create_dir(&folder).unwrap();
+        let mut bytes = vec![0u8; rows];
+        if p < 2 {
+            for i in (3..rows).step_by(251) {
+                bytes[i] = [255, 1, 17, 128][(p + i) % 4];
+            }
+            bytes[32_765..32_834].fill(99);
+        }
+        stats.push((0, if p == 2 { 0 } else { 255 }, bytes.iter().copied().map(i128::from).sum()));
+        let column = storage::encode(&Value::Vector(Column::Bytes(bytes.into()))).unwrap();
+        let options = Options { block_log: 16, codec: if p == 0 { Codec::Zstd } else { Codec::Lz4 }, level: 1, encrypt: false };
+        fs::write(folder.join("0"), encoded::encode(&column, &options, None).unwrap()).unwrap();
+    }
+    write_stats(root, &stats);
+    let queries = [
+        "SELECT COUNT(*) FROM series WHERE flag <> 0",
+        "SELECT COUNT(*) FROM series WHERE flag = 255",
+        "SELECT COUNT(*) FROM series WHERE flag < 128",
+        "SELECT flag,COUNT(*) FROM series WHERE flag >= 0 GROUP BY flag ORDER BY 2 DESC",
+        "SELECT flag,COUNT(*) FROM series WHERE flag <> 99 GROUP BY flag ORDER BY 1 DESC LIMIT 3 OFFSET 1",
+        "SELECT COUNT(*) FROM series WHERE flag <= 0",
+        "SELECT flag FROM series WHERE flag > 0 LIMIT 7",
+    ];
+    let mut normal = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| normal.query(q).unwrap()).collect();
+    let mut cached = Archive::open(root, 8 << 20).unwrap();
+    for (i, query) in queries.iter().enumerate() {
+        assert_eq!(cached.query(query).unwrap(), expected[i]);
+        if i == 0 { assert!((1..n / 2).contains(&cached.cached_bytes())); }
+    }
+    cached.clear();
+    assert_eq!(cached.cached_bytes(), 0);
+    assert_eq!(cached.query(queries[3]).unwrap(), expected[3]);
+}
+
+#[test]
 fn partition_statistics_require_whole_coverage_and_count_split_work_only_once() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

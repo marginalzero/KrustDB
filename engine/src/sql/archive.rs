@@ -559,10 +559,16 @@ impl Archive {
             let mut pages = pool::collect_parallel(wave.len(), |_| {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if compact.is_some() && !self.constrained
-                    && let Some(((part, col), _)) = wave.get(i + pool::query_threads(0).min(8))
+                if !self.constrained && (compact.is_some() || (self.index.is_none() && !offsets_only))
+                    && let Some(((part, col), None)) = wave.get(i + pool::query_threads(0).min(8))
+                    && self.rows[*part] >= 131_072
                 {
-                    crate::fs::RealFs::advise_file(&self.root.join(part.to_string()).join(col.to_string()));
+                    let path = self.root.join(part.to_string()).join(col.to_string());
+                    crate::fs::RealFs::advise_file(&path);
+                    if self.columns[*col].1 && !offsets_only {
+                        crate::fs::RealFs::advise_file(&path.with_extension("off"));
+                        crate::fs::RealFs::advise_file(&path.with_extension("str"));
+                    }
                 }
                 let ((p, c), ref window) = wave[i];
                 let path = self.root.join(p.to_string()).join(c.to_string());
