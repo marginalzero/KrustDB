@@ -2,7 +2,7 @@
 //! The column's codes keep the original row order. They identify equal
 //! values exactly, but have no ordering meaning and contain no aggregates.
 
-use super::{Archive, Batch, Numbers, Result, BLOCK_ROWS, codes::Codes, plan::{Field, Plan, Scalar, Test}};
+use super::{Archive, Batch, Numbers, Result, BLOCK_ROWS, codes::{Codes, DomainCoverage}, plan::{Field, Plan, Scalar, Test}};
 use crate::{fs::{FileSystem, OpenMode, RealFs}, pool};
 use sha2::{Digest, Sha256};
 use std::{fs, io::{self, Write}, path::Path, sync::Arc};
@@ -505,7 +505,7 @@ impl Codes {
             }).into_iter().collect::<io::Result<Vec<_>>>()?;
             let mut ids = vec![Vec::new(); rows.len()];
             for (part, data) in wanted.into_iter().zip(decoded) { ids[part] = data; }
-            return Ok(Self { ids, len, empty, dense_domain: false });
+            return Ok(Self { ids, len, empty, coverage: DomainCoverage::Unknown });
         }
         let mut fs = RealFs::scan();
         let file = fs.map(path)?;
@@ -520,6 +520,7 @@ impl Codes {
         let ids = pool::collect_parallel(rows.len(), |i| {
             decode_frame(frames[i], rows[i], len, ordinal)
         }).into_iter().collect::<io::Result<Vec<_>>>()?;
-        Ok(Self { ids, len, empty, dense_domain })
+        let coverage = if dense_domain { DomainCoverage::DenseFromIndex } else { DomainCoverage::Unknown };
+        Ok(Self { ids, len, empty, coverage })
     }
 }

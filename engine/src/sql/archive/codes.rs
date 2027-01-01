@@ -5,11 +5,20 @@ use super::{Archive, Batch, Numbers, Page, Result, plan::{Field, Plan, Scalar, T
 use crate::{fast_hash::{FastBuildHasher, FlatGroupTable, mix64}, pool};
 use std::{hash::{BuildHasher, Hash}, sync::Arc};
 
+/// Only the index builder may turn a dense mapping into persistent
+/// cardinality metadata. Runtime codes remain inputs to a fresh count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DomainCoverage {
+    Unknown,
+    DenseByConstruction,
+    DenseFromIndex,
+}
+
 pub(super) struct Codes {
     pub(super) ids: Vec<Vec<u32>>,
     pub(super) len: usize,
     pub(super) empty: Option<u32>,
-    pub(super) dense_domain: bool,
+    pub(super) coverage: DomainCoverage,
 }
 
 /// A compressed copy of the physical equality vector. Keep one presence
@@ -83,7 +92,7 @@ impl Exceptions {
 
 pub(super) enum Cached {
     Direct(Arc<Codes>),
-    Sparse { pages: Vec<Exceptions>, len: usize, empty: Option<u32>, dense_domain: bool },
+    Sparse { pages: Vec<Exceptions>, len: usize, empty: Option<u32>, coverage: DomainCoverage },
 }
 
 impl Cached {
@@ -102,7 +111,7 @@ impl Cached {
         let total: usize = estimates.iter().map(|x| x.2).sum();
         if present * 3 <= total * 2 { return None; }
         let pages = pool::collect_parallel(codes.ids.len(), |i| Exceptions::pack(&codes.ids[i], estimates[i].0));
-        let compressed = Self::Sparse { pages, len: codes.len, empty: codes.empty, dense_domain: codes.dense_domain };
+        let compressed = Self::Sparse { pages, len: codes.len, empty: codes.empty, coverage: codes.coverage };
         (compressed.size() <= spare).then_some(compressed)
     }
 
@@ -131,9 +140,9 @@ impl Cached {
     pub(super) fn read(&self) -> Arc<Codes> {
         match self {
             Self::Direct(codes) => codes.clone(),
-            Self::Sparse { pages, len, empty, dense_domain } => {
+            Self::Sparse { pages, len, empty, coverage } => {
                 let ids = pool::collect_parallel(pages.len(), |i| pages[i].expand());
-                Arc::new(Codes { ids, len: *len, empty: *empty, dense_domain: *dense_domain })
+                Arc::new(Codes { ids, len: *len, empty: *empty, coverage: *coverage })
             }
         }
     }
@@ -145,7 +154,7 @@ fn cached_code_masks_round_trip_repetition_partial_words_and_unused_ids() {
     let pages: Vec<_> = [1usize, 63, 64, 65, 1027, 300_007].iter().map(|&n| {
         (0..n).map(|i| if i % 7 == 3 { i as u32 + 500 } else { 191 }).collect::<Vec<u32>>()
     }).collect();
-    let source = Codes { ids: pages, len: 400_000, empty: Some(9), dense_domain: false };
+    let source = Codes { ids: pages, len: 400_000, empty: Some(9), coverage: DomainCoverage::Unknown };
     let budget = source.size() + source.size() / 4;
     let cache = Cached::compress(&source, budget).unwrap();
     assert!(cache.size() + source.size() <= budget);
@@ -153,7 +162,7 @@ fn cached_code_masks_round_trip_repetition_partial_words_and_unused_ids() {
     assert_eq!(source.ids, copy.ids);
     assert_eq!(source.len, copy.len);
     assert_eq!(source.empty, copy.empty);
-    assert!(!copy.dense_domain);
+    assert_eq!(copy.coverage, DomainCoverage::Unknown);
     assert!(Cached::compress(&source, source.size()).is_none());
     assert!(Cached::compress(&source, 2 * source.size()).is_none());
     let mut partial = source;
@@ -237,7 +246,7 @@ impl Codes {
     // An integer range can contain holes and a dictionary can contain
     // unused spellings. Certify a dense domain only from actual row IDs.
     pub(super) fn covers_domain(&self) -> bool {
-        if self.dense_domain { return true; }
+        if self.coverage != DomainCoverage::Unknown { return true; }
         let mut bits = vec![0u64; self.len.div_ceil(64)];
         if !self.len.is_multiple_of(64) {
             *bits.last_mut().unwrap() |= u64::MAX << (self.len % 64);
@@ -269,7 +278,7 @@ impl Codes {
             let page = batches[i].page(col);
             (0..batches[i].len).map(|j| maps[i][page.values.get(j) as usize]).collect()
         });
-        Self { ids, len, empty, dense_domain: false }
+        Self { ids, len, empty, coverage: DomainCoverage::Unknown }
     }
 
     // Once the local dictionaries agree, release their bytes before
@@ -286,7 +295,7 @@ impl Codes {
                 *map = (0..*rows).map(|i| map[ids.get(i) as usize]).collect();
             }
         });
-        Self { ids: pages.into_iter().map(|(_, _, ids)| ids).collect(), len, empty, dense_domain: false }
+        Self { ids: pages.into_iter().map(|(_, _, ids)| ids).collect(), len, empty, coverage: DomainCoverage::Unknown }
     }
 
     pub(super) fn integers(batches: &[Batch], col: usize) -> Option<Self> {
@@ -301,7 +310,7 @@ impl Codes {
             let ids = pool::collect_parallel(batches.len(), |p| {
                 map_codes(&batches[p].page(col).values, |v| (v - lo) as u32)
             });
-            return Some(Self { ids, len: (hi - lo) as usize + 1, empty: None, dense_domain: false });
+            return Some(Self { ids, len: (hi - lo) as usize + 1, empty: None, coverage: DomainCoverage::Unknown });
         }
         // Keep nearly unique wide keys in their native representation.
         // This is only a cost estimate. Every encoded key is compared in full.
@@ -349,7 +358,7 @@ impl Codes {
     fn merge_integers(local: Vec<(Vec<u64>, Vec<u32>)>) -> Self {
         if local.len() == 1 {
             let (keys, ids) = local.into_iter().next().unwrap();
-            return Self { ids: vec![ids], len: keys.len(), empty: None, dense_domain: true };
+            return Self { ids: vec![ids], len: keys.len(), empty: None, coverage: DomainCoverage::DenseByConstruction };
         }
         let (keys, mut pages): (Vec<_>, Vec<_>) = local.into_iter().unzip();
         let sizes: Vec<_> = keys.iter().map(Vec::len).collect();
@@ -363,7 +372,7 @@ impl Codes {
             }
         });
         // Each key in the merged maps was inserted by a source row.
-        Self { ids: pages, len, empty: None, dense_domain: true }
+        Self { ids: pages, len, empty: None, coverage: DomainCoverage::DenseByConstruction }
     }
 }
 

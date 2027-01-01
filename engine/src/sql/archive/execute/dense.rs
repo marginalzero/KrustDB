@@ -3,7 +3,14 @@
 use super::{Scalar, Packed, Piece, Batch, Cell, Codes, Field, Metric, Numbers, Plan, Row, Winner, Work, codes, compare, compare_by, pool, simd, take_best};
 use crate::fast_hash::FlatGroupTable;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISTINCT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn distinct(ids: &Codes, jobs: &[Work]) -> i64 {
+    #[cfg(test)]
+    DISTINCT_SCANS.set(DISTINCT_SCANS.get() + 1);
     let words = ids.len.div_ceil(64);
     let rows: usize = jobs.iter().map(|job| job.range.len()).sum();
     // Avoid creating a large private bitmap for every hardware thread
@@ -445,9 +452,9 @@ fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool, const LOW:
 fn distinct_slot_bits_preserve_pairs_in_a_partial_final_stripe() {
     let domain = 65_553;
     let values = (0..domain).chain((0..domain).rev()).chain(0..4097).map(|i| i as u32).collect();
-    let ids = Codes { ids: vec![values], len: domain, empty: None, dense_domain: true };
+    let ids = Codes { ids: vec![values], len: domain, empty: None, coverage: super::DomainCoverage::DenseByConstruction };
     let keys = (0..ids.ids[0].len()).map(|i| ((i / 13) % 179) as u32).collect();
-    let groups = Codes { ids: vec![keys], len: 179, empty: None, dense_domain: true };
+    let groups = Codes { ids: vec![keys], len: 179, empty: None, coverage: super::DomainCoverage::DenseByConstruction };
     let jobs = [Work { part: 0, rows: None, range: 0..ids.ids[0].len() }];
     let keys = PairKeys::Single(&groups);
     for slots in [4, 16, 128, 256] {

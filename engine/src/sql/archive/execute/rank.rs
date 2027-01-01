@@ -571,13 +571,13 @@ pub(super) fn narrow<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], job
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::Codes;
+    use super::super::{Codes, DomainCoverage};
     use std::sync::Arc;
 
     #[test]
     fn packed_cutoff_keeps_saturated_buckets_and_all_occurrences_of_possible_winners() {
         let values: Vec<u32> = (0..32_768).map(|i| if i < 800 { 0 } else { i / 4 }).collect();
-        let codes = Codes { ids: vec![values], len: 8192, empty: None, dense_domain: true };
+        let codes = Codes { ids: vec![values], len: 8192, empty: None, coverage: DomainCoverage::DenseByConstruction };
         let packed = Packed(vec![(Piece::Code(&codes), 0), (Piece::Code(&codes), 13)], 26);
         let rows: Vec<u32> = (16_384..32_768).step_by(2).collect();
         let jobs = [
