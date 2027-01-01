@@ -522,6 +522,11 @@ fn prepare(
             }
             continue;
         }
+        if let Test::Text(value, neg) = test && value.is_empty() && store.has_occupancy(col) {
+            store.occupied_rows(col, *neg, &live, &mut selected)?;
+            live.retain(|&p| !selected[p].as_ref().unwrap().is_empty());
+            continue;
+        }
         if store.columns[col].1 && !sizes[col]
             && dictionary::stream_filter(store, plan, batches, &mut live, &mut selected, col, test)?
         {

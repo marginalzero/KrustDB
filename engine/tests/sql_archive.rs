@@ -529,6 +529,60 @@ fn count_ranked_measures_include_every_row_of_competing_pairs() {
 }
 
 #[test]
+fn dictionary_occupancy_keeps_partial_words_and_intersects_selections() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sizes = [66_048usize, 65_537, 65_599, 65_540];
+    fs::write(root.join("columns"), "KrustColumns1 visits\n66048 65537 65599 65540\nk long\nname text\n").unwrap();
+    let mut bytes = Vec::new();
+    let mut offsets = vec![0, 0];
+    for i in 1..=1536 {
+        bytes.extend_from_slice(format!("é{i}").as_bytes());
+        offsets.push(bytes.len() as i32);
+    }
+    offsets.push(bytes.len() as i32);
+    for (p, n) in sizes.into_iter().enumerate() {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let ids = (0..n).map(|i| match (i + p) % 7 {
+            0 | 1 => (1 + i % 1536) as i16,
+            2 => 1537,
+            _ => 0,
+        }).collect();
+        vector(&path, "0", Column::Bytes((0..n).map(|i| (i % 53) as u8).collect()));
+        vector(&path, "1", Column::Shorts(ids));
+        vector(&path, "1.str", Column::Bytes(bytes.clone().into()));
+        vector(&path, "1.off", Column::Ints(offsets.clone().into()));
+    }
+    let sql = [
+        "SELECT COUNT(*) FROM visits WHERE name <> ''",
+        "SELECT COUNT(*) FROM visits WHERE name = ''",
+        "SELECT k, COUNT(*) FROM visits WHERE name <> '' GROUP BY k ORDER BY k",
+        "SELECT k, COUNT(*) FROM visits WHERE k < 10 AND name = '' GROUP BY k ORDER BY k",
+        "SELECT COUNT(*), SUM(OCTET_LENGTH(name)) FROM visits WHERE k > 48 AND name <> ''",
+        "SELECT name, COUNT(*) FROM visits WHERE name <> '' GROUP BY name ORDER BY name LIMIT 8",
+        "SELECT COUNT(*) FROM visits WHERE name = '' AND name <> ''",
+        "SELECT name FROM visits WHERE name <> '' LIMIT 4 OFFSET 13",
+    ];
+    let mut direct = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = sql.iter().map(|q| direct.query(q).unwrap()).collect();
+    Archive::build_index(root).unwrap();
+    let flags = root.join("scan/1.occupancy");
+    assert!(flags.is_file());
+    for budget in [0, 1024, 8 << 20] {
+        let mut reader = Archive::open(root, budget).unwrap();
+        for i in (0..sql.len()).chain((0..sql.len()).rev()) {
+            assert_eq!(reader.query(sql[i]).unwrap(), expected[i], "{}", sql[i]);
+            assert!(reader.cached_bytes() <= budget);
+        }
+    }
+    let mut bytes = fs::read(&flags).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(flags, bytes).unwrap();
+    assert!(Archive::open(root, 0).unwrap().query(sql[0]).is_err());
+}
+
+#[test]
 fn large_dictionaries_validate_multibyte_sequences_across_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

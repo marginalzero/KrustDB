@@ -4,6 +4,7 @@ mod codes;
 mod execute;
 mod grams;
 mod index;
+mod occupancy;
 mod plan;
 mod runs;
 mod simd;

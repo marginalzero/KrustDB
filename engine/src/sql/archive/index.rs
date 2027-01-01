@@ -13,6 +13,8 @@ pub(super) const GRAMS: u8 = 2;
 pub(super) const BLOCKS: u8 = 4;
 pub(super) const SORTED_TEXT: u8 = 8;
 pub(super) const RUNS: u8 = 16;
+// This flag applies to text. Numeric columns use the bit for runs.
+pub(super) const OCCUPANCY: u8 = RUNS;
 pub(super) const CLUSTERED: u8 = 32;
 pub(super) const GRAM_ENDS: u8 = 64;
 const DENSE_IDS: u8 = 128;
@@ -153,6 +155,9 @@ impl Archive {
                 codes
             };
             drop(batches);
+            if text && super::occupancy::build(stage, c, &codes).map_err(|e| e.to_string())? {
+                *entry |= OCCUPANCY;
+            }
             let path = stage.join(c.to_string());
             let size = codes.save(&path, c).map_err(|e| e.to_string())?;
             // Incompressible numeric IDs would nearly duplicate the source.
@@ -206,7 +211,11 @@ impl Archive {
         if !needed.iter().any(|&v| v) { return Ok(()); }
         let mut use_ids = vec![false; self.columns.len()];
         for (c, t) in &plan.filters {
-            if matches!(t, Test::Text(s, _) if s.is_empty()) { use_ids[*c] = true; }
+            // A predicate on spelling length needs only a bit. The key
+            // and measure passes below can still request complete IDs.
+            if matches!(t, Test::Text(s, _) if s.is_empty()) && !self.has_occupancy(*c) {
+                use_ids[*c] = true;
+            }
         }
         for x in plan.keys.iter().chain(plan.fields.iter().filter_map(|f| match f {
             Field::Distinct(k) => Some(k), _ => None,
