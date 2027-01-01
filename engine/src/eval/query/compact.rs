@@ -94,9 +94,11 @@ fn histogram<K: Copy + Into<i64> + Sync, V: Copy + Into<i64> + Sync>(
     Some((groups, result))
 }
 
-/// Group byte quantities over a wider integer domain. Every key is checked
+/// Group packed quantities over a wider integer domain. Every key is checked
 /// before indexing, including keys after the sampled prefix.
-fn wide_sum<K: Copy + Sync + Into<i64>>(keys: &[K], values: &[u8], threads: usize) -> Option<(Vec<i64>, Vec<i64>)> {
+fn wide_sum<K: Copy + Sync + Into<i64>, V: Copy + Sync + Into<u16>>(
+    keys: &[K], values: &[V], threads: usize,
+) -> Option<(Vec<i64>, Vec<i64>)> {
     let n = keys.len();
     if n < 262_144 {
         return None;
@@ -129,11 +131,11 @@ const PRESENT: u64 = 1 << 63;
 
 /// Each worker owns a contiguous array. A single bit preserves all-zero
 /// groups without a second dependent read-modify-write to a presence map.
-fn dense_sums<K: Copy + Sync + Into<i64>>(
-    keys: &[K], domain: usize, values: &[u8], threads: usize,
+fn dense_sums<K: Copy + Sync + Into<i64>, V: Copy + Sync + Into<u16>>(
+    keys: &[K], domain: usize, values: &[V], threads: usize,
 ) -> Option<Vec<u64>> {
     let n = keys.len();
-    if n != values.len() || n as u64 > (PRESENT - 1) / 255 {
+    if n != values.len() || n as u64 > (PRESENT - 1) / u64::from(u16::MAX) {
         return None;
     }
     let workers = threads.min(n / 65_536).max(1);
@@ -144,7 +146,7 @@ fn dense_sums<K: Copy + Sync + Into<i64>>(
         let mut sums = vec![0u64; domain];
         for (&key, &v) in keys[r.clone()].iter().zip(&values[r]) {
             let slot = &mut sums[key.into() as usize];
-            *slot = (*slot + u64::from(v)) | PRESENT;
+            *slot = (*slot + u64::from(v.into())) | PRESENT;
         }
         sums
     });
@@ -178,7 +180,19 @@ pub(super) fn aggregate(keys: &Column, aggs: &[GroupAgg<'_>], threads: usize) ->
         Column::Longs(xs) => {
             let packed = values.and_then(|qtys| {
                 let bytes = xs.byte_scan(threads);
-                let scan = qtys.byte_scan(threads)?;
+                let Some(scan) = qtys.byte_scan(threads) else {
+                    // A failed byte encoding can still fit every quantity
+                    // in a word. The packed input has no null sentinel.
+                    if xs.is_mapped() { return None; }
+                    let payload = qtys.narrow_words(threads)?;
+                    if let Some(keys) = bytes.filter(|s| !s.biased) {
+                        return wide_sum(keys.data, payload, threads);
+                    }
+                    if let Some(keys) = xs.narrow_words(threads) {
+                        return wide_sum(keys, payload, threads);
+                    }
+                    return wide_sum(&xs[..], payload, threads);
+                };
                 let payload = scan.data;
                 if let Some(keys) = bytes {
                     return Some(if scan.biased {
@@ -259,31 +273,50 @@ fn packed_sum_groups<const BIASED: bool>(scan: crate::items::ByteScan<'_>, value
     (groups, totals)
 }
 
-/// Keep only one reduction in the hot loop. A nonzero sum proves a match.
-/// For zero (including wraparound), check the keys to distinguish a group
-/// of zeros from no matching rows.
-pub(super) fn packed_equal_sum(keys: &[u8], values: &[u8], target: u8, biased: bool) -> (i64, bool) {
-    if biased {
-        equal_sum::<true>(keys, values, target)
+/// Dispatch the two widths independently, outside the worker loop.
+pub(super) fn packed_equal(
+    keys: &crate::Items<i64>, values: &crate::Items<i64>, target: i64, threads: usize,
+) -> Option<Vec<(i64, bool)>> {
+    fn scan<K: Copy + Eq + Sync>(
+        keys: &[K], values: &crate::Items<i64>, target: Option<K>, threads: usize,
+    ) -> Option<Vec<(i64, bool)>> {
+        let Some(target) = target else { return Some(Vec::new()); };
+        if let Some(xs) = values.byte_scan(threads) {
+            return Some(pool::map_chunks(keys.len(), 128, 65_536, threads, |r| {
+                packed_equal_sum(&keys[r.clone()], &xs.data[r], target, xs.biased)
+            }));
+        }
+        let words = values.narrow_words(threads)?;
+        Some(pool::map_chunks(keys.len(), 128, 65_536, threads, |r| {
+            packed_equal_sum(&keys[r.clone()], &words[r], target, false)
+        }))
+    }
+    if let Some(xs) = keys.byte_scan(threads) {
+        scan(xs.data, values, xs.code(target), threads)
     } else {
-        equal_sum::<false>(keys, values, target)
+        scan(keys.narrow_words(threads)?, values, u16::try_from(target).ok(), threads)
     }
 }
 
-fn equal_sum<const BIASED: bool>(keys: &[u8], values: &[u8], target: u8) -> (i64, bool) {
+/// A nonzero sum proves a match. For zero (including wraparound), check
+/// the keys to distinguish a group of zeros from no matching rows.
+fn packed_equal_sum<K: Copy + Eq, V: Copy + Into<u16>>(keys: &[K], values: &[V], target: K, biased: bool) -> (i64, bool) {
     debug_assert_eq!(keys.len(), values.len());
     let mut total = 0i64;
     for (xs, ys) in keys.chunks(65_536).zip(values.chunks(65_536)) {
-        // At most 65,536 * 255 per block, even when all keys match.
-        if BIASED {
-            let sum: i32 = xs.iter().zip(ys).map(|(&k, &v)| {
-                if k == target && v != 0 { i32::from(v) - 128 } else { 0 }
+        // At most 65,536 * 65,535 per block, even when all keys match.
+        if biased {
+            // Mask first so nonmatches and nulls both become encoded
+            // zero. Widen unsigned bytes and subtract the bias once.
+            let sum: u32 = xs.iter().zip(ys).map(|(&k, &v)| {
+                let raw = u32::from(v.into()) & 0u32.wrapping_sub(u32::from(k == target));
+                raw | (u32::from(raw == 0) << 7)
             }).sum();
-            total = total.wrapping_add(i64::from(sum));
+            total = total.wrapping_add(i64::from(sum) - 128 * xs.len() as i64);
             continue;
         }
         let sum: u32 = xs.iter().zip(ys)
-            .map(|(&k, &v)| u32::from(if k == target { v } else { 0 }))
+            .map(|(&k, &v)| u32::from(if k == target { v.into() } else { 0 }))
             .sum();
         total = total.wrapping_add(i64::from(sum));
     }
@@ -325,13 +358,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn word_totals_keep_zero_groups_and_check_every_key() {
+        let n = 262_147;
+        let mut keys = vec![47i64; n];
+        let mut values = vec![u16::MAX; n];
+        keys[n - 1] = 40_025;
+        values[n - 1] = 0;
+        for threads in [1, 4] {
+            let (ids, totals) = wide_sum(&keys, &values, threads).unwrap();
+            assert_eq!(ids, [47, 40_025]);
+            assert_eq!(totals, [(n as i64 - 1) * i64::from(u16::MAX), 0]);
+        }
+        for outlier in [i64::MIN, -1, 90_000, i64::MAX] {
+            keys[n - 1] = outlier;
+            assert!(wide_sum(&keys, &values, 4).is_none());
+        }
+    }
+
+    #[test]
     fn packed_equality_tracks_zero_matches_and_tails() {
         for n in [0, 1, 7, 8, 9, 65_535, 65_536, 65_537, 131_075] {
-            let keys = vec![255; n];
-            let values = vec![0; n];
+            let keys = vec![255u8; n];
+            let values = vec![0u8; n];
+            let words = vec![u16::MAX; n];
+            let total = n as i64 * i64::from(u16::MAX);
+            assert_eq!(packed_equal_sum(&words, &words, u16::MAX, false), (total, n != 0));
+            assert_eq!(packed_equal_sum(&keys, &words, 255, false), (total, n != 0));
+            assert_eq!(packed_equal_sum(&words, &values, u16::MAX, true), (0, n != 0));
             assert_eq!(packed_equal_sum(&keys, &values, 0, false), (0, false));
             assert_eq!(packed_equal_sum(&keys, &values, 255, false), (0, n != 0));
             assert_eq!(packed_equal_sum(&keys, &keys, 255, false), (n as i64 * 255, n != 0));
+            assert_eq!(packed_equal_sum(&keys, &values, 255, true), (0, n != 0));
+            let ids: Vec<_> = (0..n).map(|i| (i % 7) as u8).collect();
+            let payload: Vec<_> = (0..n).map(|i| i as u8).collect();
+            let want = (0..n).filter(|&i| ids[i] == 0 && payload[i] != 0)
+                .map(|i| i64::from(payload[i]) - 128).sum();
+            assert_eq!(packed_equal_sum(&ids, &payload, 0, true), (want, n != 0));
         }
     }
 

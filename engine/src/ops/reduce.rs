@@ -60,26 +60,29 @@ pub(crate) fn sum_long_parallel(xs: &[i64], threads: usize) -> i64 {
 /// A losslessly packed scan still reads and sums every value. The original
 /// long slice remains authoritative for wide values and cold inputs.
 pub(crate) fn sum_long_column(xs: &crate::Items<i64>, threads: usize) -> i64 {
-    let Some(scan) = xs.byte_scan(threads) else {
-        return sum_long_parallel(xs, threads);
-    };
-    if scan.biased {
-        sum_bytes::<true>(scan.data, threads)
+    if let Some(scan) = xs.byte_scan(threads) {
+        if scan.biased {
+            sum_packed::<_, true>(scan.data, threads)
+        } else {
+            sum_packed::<_, false>(scan.data, threads)
+        }
+    } else if let Some(words) = xs.sum_words(threads) {
+        sum_packed::<_, false>(words, threads)
     } else {
-        sum_bytes::<false>(scan.data, threads)
+        sum_long_parallel(xs, threads)
     }
 }
 
-fn sum_bytes<const BIASED: bool>(bytes: &[u8], threads: usize) -> i64 {
-    let parts = pool::map_chunks(bytes.len(), 128, 65_536, threads, |r| {
-        // A bounded chunk fits in u32 even for all 255s.
-        bytes[r].chunks(65_536).map(|chunk| {
+fn sum_packed<T: Copy + Sync + Into<u16>, const BIASED: bool>(values: &[T], threads: usize) -> i64 {
+    let parts = pool::map_chunks(values.len(), 128, 65_536, threads, |r| {
+        // A bounded chunk fits in u32 even for all 65,535s.
+        values[r].chunks(65_536).map(|chunk| {
             if BIASED {
                 // A null contributes exactly the bias before correction.
-                let raw: u32 = chunk.iter().map(|&x| if x == 0 { 128 } else { u32::from(x) }).sum();
+                let raw: u32 = chunk.iter().map(|&x| match x.into() { 0 => 128, v => u32::from(v) }).sum();
                 i64::from(raw) - 128 * chunk.len() as i64
             } else {
-                i64::from(chunk.iter().map(|&x| u32::from(x)).sum::<u32>())
+                i64::from(chunk.iter().map(|&x| u32::from(x.into())).sum::<u32>())
             }
         }).fold(0i64, i64::wrapping_add)
     });
@@ -423,6 +426,62 @@ pub(crate) fn ord_u64_to_float(k: u64) -> f64 {
     }
 }
 
+/// Integer order is monotone under q's conversion to floats, including
+/// null and both infinities. Count a window around a sampled center and
+/// prove that it contains both middle ranks before converting them.
+pub(crate) fn compact_median<T: Copy + Sync + Into<i64>>(
+    xs: &[T], null: T, inf: T, threads: usize,
+) -> Option<f64> {
+    const WIDTH: usize = 4096;
+    let n = xs.len();
+    if n < 16_384 { return None; }
+    let workers = threads.min(n / 65_536).max(1);
+    if !crate::memory::fits_scratch(workers * WIDTH * size_of::<usize>()) { return None; }
+    let mut sample = [0i64; 64];
+    for (i, x) in sample.iter_mut().enumerate() { *x = xs[i * (n / 64)].into(); }
+    let center = *sample.select_nth_unstable(32).1;
+    let origin = center.saturating_sub(WIDTH as i64 / 2);
+    let offset = |x: i64| x.wrapping_sub(origin) as u64;
+    if sample.iter().filter(|&&v| offset(v) < WIDTH as u64).count() < 32 { return None; }
+
+    let parts = pool::map_chunks(n, 64, 65_536, threads, |rows| {
+        let mut counts = vec![0usize; WIDTH];
+        let mut below = 0;
+        for &x in &xs[rows] {
+            let value = x.into();
+            let i = offset(value);
+            if i < WIDTH as u64 {
+                counts[i as usize] += 1;
+            } else {
+                below += usize::from(value < origin);
+            }
+        }
+        (below, counts)
+    });
+    let mut iter = parts.into_iter();
+    let (mut below, mut counts) = iter.next()?;
+    for (less, page) in iter {
+        below += less;
+        for (total, count) in counts.iter_mut().zip(page) { *total += count; }
+    }
+    let low = (n - 1) / 2;
+    let high = n / 2;
+    if below > low { return None; }
+    let mut first = None;
+    for (i, count) in counts.into_iter().enumerate() {
+        if count == 0 { continue; }
+        below += count;
+        if below > low {
+            let value = num::as_float(origin.checked_add(i as i64)?, null.into(), inf.into());
+            if below > high {
+                return Some(num::canonical(first.map_or(value, |a: f64| (a + value) / 2.0)));
+            }
+            first = Some(value);
+        }
+    }
+    None
+}
+
 /// Parallel 11-bit histogram radix-select for exact median of a native `f64`
 /// slice in O(N) time without copying or sorting the 80 MB input buffer.
 pub(crate) fn median_f64_slice(xs: &[f64], threads: usize) -> f64 {
@@ -670,6 +729,49 @@ fn radix_select_pair(xs: &[f64], target_lo: usize, target_hi: usize, threads: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_totals_widen_each_full_word_block() {
+        for n in [0, 1, 65_535, 65_536, 65_537, 262_147] {
+            let words = vec![u16::MAX; n];
+            for workers in [1, 4] {
+                assert_eq!(sum_packed::<_, false>(&words, workers), n as i64 * i64::from(u16::MAX));
+            }
+        }
+        assert_eq!(sum_packed::<_, true>(&[0u8, 128, 255, 2], 1), 1);
+    }
+
+    #[test]
+    fn compact_integer_medians_count_outliers_and_preserve_float_conversion() {
+        let mut rng = fastrand::Rng::with_seed(9137);
+        for n in [16_384, 16_385, 262_147, 262_148] {
+            let mut xs: Vec<i64> = (0..n).map(|_| rng.i64(-383..804)).collect();
+            for (i, x) in xs.iter_mut().enumerate() {
+                if i % 17 == 0 { *x = i64::MIN; }
+                if i % 43 == 0 { *x = i64::MAX; }
+                if i % 101 == 0 { *x = -i64::MAX; }
+            }
+            let mut ordered: Vec<_> = xs.iter().map(|&x| num::as_float(x, i64::MIN, i64::MAX)).collect();
+            ordered.sort_unstable_by(|a, b| num::float_order_exact(*a, *b));
+            let expected = (ordered[(n - 1) / 2] + ordered[n / 2]) / 2.0;
+            for workers in [1, 4] {
+                assert_eq!(compact_median(&xs, i64::MIN, i64::MAX, workers), Some(expected));
+            }
+        }
+        for value in [i32::MIN, i32::MAX, -i32::MAX, -252, 0] {
+            let xs = vec![value; 32_768];
+            let got = compact_median(&xs, i32::MIN, i32::MAX, 4).unwrap();
+            assert_eq!(got.to_bits(), num::canonical(num::as_float(value, i32::MIN, i32::MAX)).to_bits());
+        }
+        let mut xs = vec![4i64; 32_768];
+        xs[..16_384].fill(1);
+        assert_eq!(compact_median(&xs, i64::MIN, i64::MAX, 4), Some(2.5));
+        xs[..16_384].fill(i64::MIN);
+        assert_eq!(compact_median(&xs, i64::MIN, i64::MAX, 4), None);
+        xs.fill(i64::MAX);
+        for x in xs.iter_mut().step_by(512) { *x = 0; }
+        assert_eq!(compact_median(&xs, i64::MIN, i64::MAX, 4), None);
+    }
 
     #[test]
     fn sum_skips_null_inputs_but_includes_wrapped_totals() {

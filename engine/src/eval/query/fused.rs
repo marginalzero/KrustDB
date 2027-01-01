@@ -897,15 +897,9 @@ pub(in crate::eval) fn eval_fused_partials(
             (Pred::Long(p_col, op, bound, _), AggSpec::SumLong(v_col)) => {
                 let parts = if let CmpOp::Eq = op
                     && len == p_col.len() && len == v_col.len()
-                    && let Some(keys) = p_col.byte_scan(threads)
-                    && let Some(values) = v_col.byte_scan(threads)
+                    && let Some(parts) = super::compact::packed_equal(p_col, v_col, *bound, threads)
                 {
-                    let Some(target) = keys.code(*bound) else {
-                        return (vec![Partial::SumLong(0)], false);
-                    };
-                    pool::map_chunks(len, 128, 65_536, threads, |r| {
-                        super::compact::packed_equal_sum(&keys.data[r.clone()], &values.data[r], target, values.biased)
-                    })
+                    parts
                 } else {
                     pool::map_chunks(len, 8, 65_536, threads, |r| {
                         let s = range.start + r.start;
@@ -1114,9 +1108,16 @@ impl Database {
 
         // Parse every output aggregate expression.
         let mut specs = Vec::with_capacity(plan.columns.len());
+        let mut average = None;
         for (_, node) in &plan.columns {
-            let spec = self.parse_fused_agg(session, node, &schema, &find_col)?;
-            specs.push(spec);
+            if let Some(spec) = self.parse_fused_agg(session, node, &schema, &find_col) {
+                specs.push(spec);
+            } else if plan.columns.len() == 1 && table.row_count() >= 16_384 {
+                let resolve = |f: &Node| self.resolve_unshadowed_builtin(session, f, &schema);
+                average = Some(super::arithmetic::plan(node, resolve, find_col)?);
+            } else {
+                return None;
+            }
         }
 
         let total_rows = table.row_count();
@@ -1135,8 +1136,12 @@ impl Database {
         order_active_preds(&mut active_preds);
 
         let threads = pool::query_threads(self.worker_limit);
-        let (partials, _) = eval_fused_partials(&active_preds, &specs, range, threads);
-        let values: Vec<Value> = partials.into_iter().map(Partial::finish).collect();
+        let values: Vec<Value> = if let Some(expr) = average {
+            vec![super::arithmetic::execute(expr, &active_preds, range, threads)?]
+        } else {
+            let (partials, _) = eval_fused_partials(&active_preds, &specs, range, threads);
+            partials.into_iter().map(Partial::finish).collect()
+        };
 
         let evaluated: Vec<(Option<String>, Value)> = plan
             .columns
@@ -1197,7 +1202,7 @@ impl Database {
         // Parse every filter predicate.
         let mut preds = Vec::with_capacity(plan.filters.len());
         for filter in &plan.filters {
-            preds.push(self.parse_fused_pred(session, filter, &schema, &find_col)?);
+            preds.push(self.parse_row_pred(session, filter, &schema, &find_col)?);
         }
 
         let total_rows = table.row_count();
@@ -1287,6 +1292,24 @@ impl Database {
                 }
                 self.globals.get(&session.qualify(name))
             }
+            _ => None,
+        }
+    }
+
+    // Recognize non-null row selections without allocating a bitmap and
+    // its negation. Keep aggregate selection and its reduction order intact.
+    pub(super) fn parse_row_pred<'a>(
+        &self, session: &Session, filter: &Node, schema: &[String],
+        find_col: &impl Fn(&Node) -> Option<&'a Column>,
+    ) -> Option<Pred<'a>> {
+        if let Some(pred) = self.parse_fused_pred(session, filter, schema, find_col) {
+            return Some(pred);
+        }
+        match find_col(self.non_null_input(session, schema, filter)?)? {
+            Column::Longs(xs) => Some(Pred::Long(xs, CmpOp::Ne, i64::MIN, xs.attr())),
+            Column::Ints(xs) => Some(Pred::Int(xs, CmpOp::Ne, i32::MIN, xs.attr())),
+            Column::Symbols(xs) => Some(Pred::SymNe(xs, 0)),
+            Column::Floats(xs) => Some(Pred::Float(xs, CmpOp::Ne, f64::NAN)),
             _ => None,
         }
     }

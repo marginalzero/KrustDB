@@ -15,7 +15,12 @@ fn fixture() -> (Database, SqlSession) {
 fn equality_indexes_preserve_duplicate_order_nulls_and_outer_rows() {
     let (db, mut sql) = fixture();
     for kind in ["INNER", "LEFT", "RIGHT", "FULL"] {
-        for condition in ["a.k=b.k", "b.k=a.k", "a.s=b.s", "a.k IS NOT DISTINCT FROM b.k"] {
+        for condition in [
+            "a.k=b.k", "b.k=a.k", "a.s=b.s", "a.k IS NOT DISTINCT FROM b.k",
+            "a.k=b.k AND b.s=a.s", "b.k IS NOT DISTINCT FROM a.k AND a.s=b.s",
+            "a.k=b.k AND (b.s IS NOT DISTINCT FROM a.s AND b.k=a.k)",
+            "a.s IS NOT DISTINCT FROM b.s AND b.k IS NOT DISTINCT FROM a.k",
+        ] {
             let query = format!("SELECT a.idx,b.rid FROM a {kind} JOIN b ON {condition}");
             let result = db.evaluate_sql(&mut sql, &query).unwrap();
             let reference = db.evaluate_sql(&mut sql, &format!("{query} AND TRUE")).unwrap();
@@ -26,6 +31,30 @@ fn equality_indexes_preserve_duplicate_order_nulls_and_outer_rows() {
             "SELECT COALESCE(a.k,b.k),a.idx,b.rid FROM a {kind} JOIN b ON a.k=b.k AND TRUE"
         )).unwrap();
         assert_eq!(using.rows, reference.rows, "{kind}");
+        let pair = db.evaluate_sql(&mut sql, &format!("SELECT k,s,a.idx,b.rid FROM a {kind} JOIN b USING(k,s)")).unwrap();
+        let reference = db.evaluate_sql(&mut sql, &format!(
+            "SELECT COALESCE(a.k,b.k),COALESCE(a.s,b.s),a.idx,b.rid FROM a {kind} JOIN b ON a.k=b.k AND b.s=a.s AND TRUE"
+        )).unwrap();
+        assert_eq!(pair.rows, reference.rows, "{kind} USING(k,s)");
+    }
+}
+
+#[test]
+fn equality_indexes_handle_disjoint_ranges_and_sparse_integer_extremes() {
+    let (db, mut sql) = fixture();
+    for (a, b) in [
+        ("idx-40", "rid-45"),
+        ("idx-1", "rid+1000"),
+        ("CASE WHEN idx=0 THEN 9223372036854775807 ELSE -idx END", "-rid"),
+        ("CASE WHEN idx<4 THEN NULL ELSE idx%3 END", "CASE WHEN rid<5 THEN NULL ELSE rid%3 END"),
+    ] {
+        for op in ["=", "IS NOT DISTINCT FROM"] {
+            let query = format!(
+                "SELECT l.idx,r.rid FROM (SELECT idx,{a} AS x FROM a) l FULL JOIN (SELECT rid,{b} AS x FROM b) r ON l.x {op} r.x"
+            );
+            let reference = db.evaluate_sql(&mut sql, &format!("{query} AND TRUE")).unwrap();
+            assert_eq!(db.evaluate_sql(&mut sql, &query).unwrap(), reference, "{query}");
+        }
     }
 }
 
@@ -33,7 +62,8 @@ fn equality_indexes_preserve_duplicate_order_nulls_and_outer_rows() {
 fn joins_still_enforce_output_limits_and_residual_predicates() {
     let (db, sql) = fixture();
     let opts = SqlExecOptions { max_rows: Some(100), ..Default::default() };
-    for query in ["SELECT * FROM a JOIN b USING(k)", "SELECT * FROM a FULL JOIN b ON a.idx=b.rid+100"] {
+    for query in ["SELECT * FROM a JOIN b USING(k)", "SELECT * FROM a FULL JOIN b ON a.idx=b.rid+100",
+                  "SELECT * FROM a FULL JOIN b ON a.k=b.k AND a.s=b.s", "SELECT * FROM a FULL JOIN b USING(s,k)"] {
         let err = db.evaluate_sql_with_options(&sql, query, &opts).unwrap_err();
         assert_eq!(err.sqlstate(), "53000");
     }

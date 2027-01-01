@@ -1666,7 +1666,7 @@ impl Database {
 
             let mut aggs = Vec::with_capacity(plan.columns.len());
             for (_, node) in &plan.columns {
-                match self.parse_group_agg(session, node, schema, &find_agg_col) {
+                match self.parse_group_agg(session, node, schema, &find_agg_col, false) {
                     Some(a) if !matches!(a, grouped::GroupAgg::First(_) | grouped::GroupAgg::Last(_)) => {
                         aggs.push(a);
                     }
@@ -2207,6 +2207,7 @@ impl Database {
                     part_len,
                     &part_inputs,
                     tmpl,
+                    pool::query_threads(self.worker_limit),
                     |rep, partial| {
                         let h = ops::order::hash_table_row(&by_refs, rep);
                         key_row.clear();

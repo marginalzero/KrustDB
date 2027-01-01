@@ -1,6 +1,7 @@
 //! Unified qSQL planner and executor: `select`, `exec`, `update`, `delete`,
 //! functional `?[t;c;b;a;n;g]` and `![t;c;b;a]`, grouped four-part aggregates,
 //! `fby`, and splayed `update`.
+mod arithmetic;
 mod compact;
 mod page;
 mod topk;
@@ -439,6 +440,17 @@ impl Database {
         }
     }
 
+    fn non_null_input<'a>(&self, session: &Session, schema: &[String], node: &'a Node) -> Option<&'a Node> {
+        let mut arg = node;
+        for expected in [Builtin::Not, Builtin::Null] {
+            let Expr::Apply(function, operands) = &arg.expr else { return None; };
+            if self.resolve_unshadowed_builtin(session, function, schema)? != expected { return None; }
+            let [operand] = operands.as_slice() else { return None; };
+            arg = operand;
+        }
+        Some(arg)
+    }
+
     fn is_defined_non_column_name(&self, session: &Session, name: &str) -> bool {
         if name.starts_with(".z.") || name == ".Q.pn" || name == ".Q.gz" {
             return true;
@@ -869,7 +881,7 @@ impl Database {
             };
             let mut preds = Vec::with_capacity(filters.len());
             for filter in filters {
-                if let Some(p) = self.parse_fused_pred(session, filter, &schema, &find_col) {
+                if let Some(p) = self.parse_row_pred(session, filter, &schema, &find_col) {
                     preds.push(p);
                 } else {
                     break;

@@ -1,5 +1,5 @@
-//! Vectorized x86-64 (AVX2 / POPCNT) kernels for archive scans with runtime
-//! feature dispatch and portable scalar fallbacks.
+//! Archive scans with AArch64 NEON and runtime-dispatched x86-64 AVX2
+//! kernels. All entry points also support portable scalar execution.
 use crate::sql::ast::BinaryOp;
 
 #[cfg(target_arch = "x86_64")]
@@ -14,10 +14,58 @@ fn has_avx2_popcnt() -> bool {
     std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt")
 }
 
+/// Emit (start, length) for each run of equal pairs. Treat the first
+/// row of each worker slice as a new run, including at a shared key.
+pub(super) fn pair_runs(a: &[u32], b: &[u32], emit: impl FnMut(usize, usize)) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: the current CPU supports the requested instructions.
+        return unsafe { x86::pair_runs(a, b, emit) };
+    }
+    scan_pairs(a, b, emit)
+}
+
+#[inline(always)]
+fn scan_pairs(a: &[u32], b: &[u32], mut emit: impl FnMut(usize, usize)) {
+    assert_eq!(a.len(), b.len());
+    if a.is_empty() { return; }
+    let mut start = 0;
+    // Fixed-width comparisons lower to vector instructions. Only the
+    // rows following a change need to touch the scatter buffers.
+    let mut i = 0;
+    while i + 32 < a.len() {
+        let (x, y) = (&a[i..=i + 32], &b[i..=i + 32]);
+        let mut mask = 0u32;
+        for k in 0..32 {
+            let change = (x[k] ^ x[k + 1]) | (y[k] ^ y[k + 1]);
+            mask |= u32::from(change != 0) << k;
+        }
+        while mask != 0 {
+            let end = i + mask.trailing_zeros() as usize + 1;
+            emit(start, end - start);
+            start = end;
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    for k in i + 1..a.len() {
+        if (a[k], b[k]) != (a[k - 1], b[k - 1]) {
+            emit(start, k - start);
+            start = k;
+        }
+    }
+    emit(start, a.len() - start);
+}
+
 // --- Single-pass min/max over nonempty numeric slices ---
 
 pub(super) fn minmax_u8(xs: &[u8]) -> (u8, u8) {
     debug_assert!(!xs.is_empty());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 64 {
+        // SAFETY: NEON is enabled for this target.
+        return unsafe { neon::minmax_u8(xs) };
+    }
     #[cfg(target_arch = "x86_64")]
     if xs.len() >= 64 && has_avx2() {
         // SAFETY: AVX2 availability was checked above.
@@ -28,6 +76,11 @@ pub(super) fn minmax_u8(xs: &[u8]) -> (u8, u8) {
 
 pub(super) fn minmax_i16(xs: &[i16]) -> (i16, i16) {
     debug_assert!(!xs.is_empty());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 64 {
+        // SAFETY: NEON is enabled for this target.
+        return unsafe { neon::minmax_i16(xs) };
+    }
     #[cfg(target_arch = "x86_64")]
     if xs.len() >= 32 && has_avx2() {
         // SAFETY: AVX2 availability was checked above.
@@ -38,6 +91,11 @@ pub(super) fn minmax_i16(xs: &[i16]) -> (i16, i16) {
 
 pub(super) fn minmax_i32(xs: &[i32]) -> (i32, i32) {
     debug_assert!(!xs.is_empty());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 64 {
+        // SAFETY: NEON is enabled for this target.
+        return unsafe { neon::minmax_i32(xs) };
+    }
     #[cfg(target_arch = "x86_64")]
     if xs.len() >= 16 && has_avx2() {
         // SAFETY: AVX2 availability was checked above.
@@ -48,6 +106,11 @@ pub(super) fn minmax_i32(xs: &[i32]) -> (i32, i32) {
 
 pub(super) fn minmax_i64(xs: &[i64]) -> (i64, i64) {
     debug_assert!(!xs.is_empty());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 64 {
+        // SAFETY: NEON is enabled for this target.
+        return unsafe { neon::minmax_i64(xs) };
+    }
     #[cfg(target_arch = "x86_64")]
     if xs.len() >= 16 && has_avx2() {
         // SAFETY: AVX2 availability was checked above.
@@ -65,6 +128,11 @@ fn scalar_minmax<T: Copy + Ord>(xs: &[T]) -> (T, T) {
 // --- Widening numeric sums ---
 
 pub(super) fn sum_u8(xs: &[u8]) -> i64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 64 {
+        // SAFETY: NEON is enabled for this target.
+        return unsafe { neon::sum_u8(xs) };
+    }
     #[cfg(target_arch = "x86_64")]
     if xs.len() >= 64 && has_avx2() {
         // SAFETY: AVX2 availability was checked above.
@@ -74,6 +142,11 @@ pub(super) fn sum_u8(xs: &[u8]) -> i64 {
 }
 
 pub(super) fn sum_i16(xs: &[i16]) -> i64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 64 {
+        // SAFETY: NEON is enabled for this target.
+        return unsafe { neon::sum_i16(xs) };
+    }
     #[cfg(target_arch = "x86_64")]
     if xs.len() >= 32 && has_avx2() {
         // SAFETY: AVX2 availability was checked above.
@@ -91,10 +164,51 @@ pub(super) fn sum_i32(xs: &[i32]) -> i64 {
     xs.iter().map(|&v| i64::from(v)).sum()
 }
 
+// Split a signed value into a signed high half and an unsigned low
+// half so each independent sum can vectorize without a carry chain.
+// Both halves fit in 64 bits even for a full chunk of extreme inputs.
+pub(super) fn sum_i64(xs: &[i64]) -> i128 {
+    #[cfg(target_arch = "x86_64")]
+    if xs.len() >= 32 && has_avx2() {
+        // SAFETY: AVX2 availability was checked above.
+        return unsafe { x86::sum_i64(xs) };
+    }
+    sum_halves(xs)
+}
+
+#[inline(always)]
+fn sum_halves(xs: &[i64]) -> i128 {
+    let mut total = 0i128;
+    for page in xs.chunks(1 << 30) {
+        let (mut low, mut high) = (0u64, 0i64);
+        for &x in page {
+            low += u64::from(x as u32);
+            high += x >> 32;
+        }
+        total += (i128::from(high) << 32) + i128::from(low);
+    }
+    total
+}
+
 // --- Bitset union popcount for exact distinct ---
 
 pub(super) fn or_popcount_bitsets(bits: &[Vec<u64>]) -> i64 {
     if bits.is_empty() { return 0; }
+    let words = bits[0].len();
+    assert!(bits.iter().all(|b| b.len() == words), "bitsets must have equal lengths");
+    // Split the output by word position. Each worker owns a disjoint
+    // range of the union, so the final reduction just adds counts.
+    let workers = (words.saturating_mul(bits.len()) >> 17).min(32).min(crate::pool::query_threads(0));
+    if workers >= 2 {
+        return crate::pool::map_chunks(words, 64, 1024, workers, |range| {
+            let pages: Vec<_> = bits.iter().map(|page| &page[range.clone()]).collect();
+            union(&pages)
+        }).into_iter().sum();
+    }
+    union(&bits.iter().map(Vec::as_slice).collect::<Vec<_>>())
+}
+
+fn union(bits: &[&[u64]]) -> i64 {
     let words = bits[0].len();
     assert!(bits.iter().all(|b| b.len() == words), "bitsets must have equal lengths");
     #[cfg(target_arch = "x86_64")]
@@ -102,7 +216,18 @@ pub(super) fn or_popcount_bitsets(bits: &[Vec<u64>]) -> i64 {
         // SAFETY: AVX2 and POPCNT availability were checked above.
         return unsafe { x86::or_popcount_bitsets(bits, words) };
     }
-    (0..words).map(|i| i64::from(bits.iter().fold(0u64, |acc, b| acc | b[i]).count_ones())).sum()
+    // Fold consecutive words of each worker's page into a small local
+    // block. Each source is linear and the final population count can vectorize.
+    let mut total = 0;
+    for start in (0..words).step_by(64) {
+        let end = words.min(start + 64);
+        let mut block = [0u64; 64];
+        for page in bits {
+            for (a, &v) in block.iter_mut().zip(&page[start..end]) { *a |= v; }
+        }
+        total += block.into_iter().map(|x| i64::from(x.count_ones())).sum::<i64>();
+    }
+    total
 }
 
 // --- Constant-outcome check when an i64 bound falls outside a narrow type ---
@@ -125,6 +250,11 @@ pub(super) fn count_cmp_u8(xs: &[u8], op: BinaryOp, v: i64) -> usize {
         return if all { xs.len() } else { 0 };
     }
     let bound = v as u8;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 64 {
+        // SAFETY: NEON is enabled for this target.
+        return unsafe { neon::count_cmp_u8(xs, op, bound) };
+    }
     #[cfg(target_arch = "x86_64")]
     if xs.len() >= 64 && has_avx2_popcnt() {
         // SAFETY: AVX2 and POPCNT availability were checked above.
@@ -138,6 +268,11 @@ pub(super) fn count_cmp_i16(xs: &[i16], op: BinaryOp, v: i64) -> usize {
         return if all { xs.len() } else { 0 };
     }
     let bound = v as i16;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 64 {
+        // SAFETY: NEON is enabled for this target.
+        return unsafe { neon::count_cmp_i16(xs, op, bound) };
+    }
     #[cfg(target_arch = "x86_64")]
     if xs.len() >= 32 && has_avx2_popcnt() {
         // SAFETY: AVX2 and POPCNT availability were checked above.
@@ -195,9 +330,14 @@ pub(super) fn filter_cmp_u8(xs: &[u8], base: u32, op: BinaryOp, v: i64, out: &mu
     }
     let bound = v as u8;
     #[cfg(target_arch = "x86_64")]
-    if xs.len() >= 64 && has_avx2() {
-        // SAFETY: AVX2 availability was checked above.
+    if xs.len() >= 64 && has_avx2_popcnt() {
+        // SAFETY: AVX2 and POPCNT availability were checked above.
         return unsafe { x86::filter_cmp_u8(xs, base, op, bound, out) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 32 {
+        // SAFETY: compiled only for targets with NEON enabled.
+        return unsafe { neon::filter_cmp_u8(xs, base, op, bound, out) };
     }
     scalar_filter_cmp(xs, base, op, bound, out)
 }
@@ -211,9 +351,14 @@ pub(super) fn filter_cmp_i16(xs: &[i16], base: u32, op: BinaryOp, v: i64, out: &
     }
     let bound = v as i16;
     #[cfg(target_arch = "x86_64")]
-    if xs.len() >= 32 && has_avx2() {
-        // SAFETY: AVX2 availability was checked above.
+    if xs.len() >= 32 && has_avx2_popcnt() {
+        // SAFETY: AVX2 and POPCNT availability were checked above.
         return unsafe { x86::filter_cmp_i16(xs, base, op, bound, out) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 32 {
+        // SAFETY: compiled only for targets with NEON enabled.
+        return unsafe { neon::filter_cmp_i16(xs, base, op, bound, out) };
     }
     scalar_filter_cmp(xs, base, op, bound, out)
 }
@@ -227,9 +372,14 @@ pub(super) fn filter_cmp_i32(xs: &[i32], base: u32, op: BinaryOp, v: i64, out: &
     }
     let bound = v as i32;
     #[cfg(target_arch = "x86_64")]
-    if xs.len() >= 16 && has_avx2() {
-        // SAFETY: AVX2 availability was checked above.
+    if xs.len() >= 16 && has_avx2_popcnt() {
+        // SAFETY: AVX2 and POPCNT availability were checked above.
         return unsafe { x86::filter_cmp_i32(xs, base, op, bound, out) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 32 {
+        // SAFETY: compiled only for targets with NEON enabled.
+        return unsafe { neon::filter_cmp_i32(xs, base, op, bound, out) };
     }
     scalar_filter_cmp(xs, base, op, bound, out)
 }
@@ -238,10 +388,15 @@ pub(super) fn filter_cmp_u32_eq(xs: &[u32], base: u32, target: u32, negated: boo
     assert!(out.len() >= xs.len(), "filter output must hold every input row");
     let op = if negated { BinaryOp::NotEq } else { BinaryOp::Eq };
     #[cfg(target_arch = "x86_64")]
-    if xs.len() >= 16 && has_avx2() {
-        // SAFETY: AVX2 availability was checked above; u32 and i32 have identical equality semantics.
+    if xs.len() >= 16 && has_avx2_popcnt() {
+        // SAFETY: AVX2 and POPCNT availability were checked above; u32 and i32 have identical equality semantics.
         let signed = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<i32>(), xs.len()) };
         return unsafe { x86::filter_cmp_i32(signed, base, op, target as i32, out) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 32 {
+        // SAFETY: compiled only for targets with NEON enabled.
+        return unsafe { neon::filter_cmp_u32(xs, base, op, target, out) };
     }
     scalar_filter_cmp(xs, base, op, target, out)
 }
@@ -249,9 +404,14 @@ pub(super) fn filter_cmp_u32_eq(xs: &[u32], base: u32, target: u32, negated: boo
 pub(super) fn filter_cmp_i64(xs: &[i64], base: u32, op: BinaryOp, v: i64, out: &mut [u32]) -> usize {
     assert!(out.len() >= xs.len(), "filter output must hold every input row");
     #[cfg(target_arch = "x86_64")]
-    if xs.len() >= 16 && has_avx2() {
-        // SAFETY: AVX2 availability was checked above.
+    if xs.len() >= 16 && has_avx2_popcnt() {
+        // SAFETY: AVX2 and POPCNT availability were checked above.
         return unsafe { x86::filter_cmp_i64(xs, base, op, v, out) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 32 {
+        // SAFETY: compiled only for targets with NEON enabled.
+        return unsafe { neon::filter_cmp_i64(xs, base, op, v, out) };
     }
     scalar_filter_cmp(xs, base, op, v, out)
 }
@@ -279,10 +439,40 @@ fn scalar_filter_cmp<T: Copy + Ord>(xs: &[T], base: u32, op: BinaryOp, v: T, out
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+
+// Expand a comparison mask to stable, zero-based offsets. Each group
+// consumes eight input rows, so the caller can always write eight slots
+// and reuse the tail for the next group.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon")))]
+static LANES: [[u8; 8]; 256] = {
+    let mut table = [[0u8; 8]; 256];
+    let mut mask = 0;
+    while mask < 256 {
+        let mut k = 0;
+        let mut bit = 0;
+        while bit < 8 {
+            if mask & (1 << bit) != 0 {
+                table[mask][k] = bit;
+                k += 1;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    table
+};
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::{BinaryOp, scalar_count_cmp, scalar_filter_cmp};
     use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn pair_runs(a: &[u32], b: &[u32], emit: impl FnMut(usize, usize)) {
+        super::scan_pairs(a, b, emit);
+    }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn minmax_u8(xs: &[u8]) -> (u8, u8) {
@@ -486,22 +676,33 @@ mod x86 {
         total
     }
 
+    // Inline the independent high/low reductions under AVX2 so the
+    // portable executable can still use full-width integer operations.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn sum_i64(xs: &[i64]) -> i128 { super::sum_halves(xs) }
+
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn or_popcount_bitsets(bits: &[Vec<u64>], words: usize) -> i64 {
-        let chunks = words / 4;
+    pub(super) unsafe fn or_popcount_bitsets(bits: &[&[u64]], words: usize) -> i64 {
         let mut total = 0i64;
         let mut buf = [0u64; 4];
-        for c in 0..chunks {
-            let off = c * 4;
-            let mut acc = unsafe { _mm256_loadu_si256(bits[0].as_ptr().add(off).cast()) };
-            for b in &bits[1..] {
-                let v = unsafe { _mm256_loadu_si256(b.as_ptr().add(off).cast()) };
-                acc = _mm256_or_si256(acc, v);
+        // Read a full run of cache lines before moving to the next
+        // worker's bitset. All pages have exactly `words` entries.
+        for off in (0..words / 32 * 32).step_by(32) {
+            let mut acc = [_mm256_setzero_si256(); 8];
+            for b in bits {
+                for (j, a) in acc.iter_mut().enumerate() {
+                    // SAFETY: each 32-word chunk has eight full vectors.
+                    let v = unsafe { _mm256_loadu_si256(b.as_ptr().add(off + j * 4).cast()) };
+                    *a = _mm256_or_si256(*a, v);
+                }
             }
-            unsafe { _mm256_storeu_si256(buf.as_mut_ptr().cast(), acc); }
-            total += i64::from(buf[0].count_ones() + buf[1].count_ones() + buf[2].count_ones() + buf[3].count_ones());
+            for v in acc {
+                // SAFETY: buf has room for exactly one unaligned vector.
+                unsafe { _mm256_storeu_si256(buf.as_mut_ptr().cast(), v); }
+                total += i64::from(buf[0].count_ones() + buf[1].count_ones() + buf[2].count_ones() + buf[3].count_ones());
+            }
         }
-        for i in chunks * 4..words {
+        for i in words / 32 * 32..words {
             let word = bits.iter().fold(0u64, |acc, b| acc | b[i]);
             total += i64::from(word.count_ones());
         }
@@ -613,94 +814,41 @@ mod x86 {
         count + scalar_count_cmp(&xs[chunks * 4..], op, bound)
     }
 
-    // Each mask contributes at most one row per input element. The safe
-    // entry points check the output length before any pointer arithmetic.
-    #[inline(always)]
-    unsafe fn emit_mask32(mut m: u32, start: u32, dst: *mut u32, n: &mut usize) {
-        if m == 0 { return; }
-        if m == u32::MAX {
-            let mut p = unsafe { dst.add(*n) };
-            for i in 0..32u32 {
-                unsafe { *p = start + i; p = p.add(1); }
-            }
-            *n += 32;
-            return;
-        }
-        let mut idx = *n;
-        while m != 0 {
-            let bit = m.trailing_zeros();
-            unsafe { *dst.add(idx) = start + bit; }
-            idx += 1;
-            m &= m - 1;
-        }
-        *n = idx;
+    // SAFETY: the caller checked AVX2 and POPCNT and reserved an output lane for
+    // every input. Only the prefix of each store is committed. The next
+    // store can overwrite its unused tail without crossing the end.
+    #[inline]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn emit_mask8(mask: u8, start: u32, dst: *mut u32, n: &mut usize) {
+        // SAFETY: each lookup row holds exactly eight byte offsets.
+        let offsets = unsafe { _mm_loadl_epi64(super::LANES[mask as usize].as_ptr().cast()) };
+        let packed = _mm256_add_epi32(_mm256_set1_epi32(start as i32), _mm256_cvtepu8_epi32(offsets));
+        unsafe { _mm256_storeu_si256(dst.add(*n).cast(), packed); }
+        *n += mask.count_ones() as usize;
     }
 
-    #[inline(always)]
-    unsafe fn emit_mask16_even(mut m: u32, start: u32, dst: *mut u32, n: &mut usize) {
-        m &= 0x5555_5555;
-        if m == 0 { return; }
-        if m == 0x5555_5555 {
-            let mut p = unsafe { dst.add(*n) };
-            for i in 0..16u32 {
-                unsafe { *p = start + i; p = p.add(1); }
-            }
-            *n += 16;
-            return;
+    #[inline]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn emit_mask32(mask: u32, start: u32, dst: *mut u32, n: &mut usize) {
+        if mask == 0 { return; }
+        for i in [0, 8, 16, 24] {
+            // SAFETY: at most eight lanes per submask, 32 in total.
+            unsafe { emit_mask8((mask >> i) as u8, start + i, dst, n); }
         }
-        let mut idx = *n;
-        while m != 0 {
-            let bit = m.trailing_zeros() >> 1;
-            unsafe { *dst.add(idx) = start + bit; }
-            idx += 1;
-            m &= m - 1;
-        }
-        *n = idx;
     }
 
-    #[inline(always)]
-    unsafe fn emit_mask8(mut m: u32, start: u32, dst: *mut u32, n: &mut usize) {
-        if m == 0 { return; }
-        if m == 0xff {
-            let mut p = unsafe { dst.add(*n) };
-            for i in 0..8u32 {
-                unsafe { *p = start + i; p = p.add(1); }
-            }
-            *n += 8;
-            return;
-        }
-        let mut idx = *n;
-        while m != 0 {
-            let bit = m.trailing_zeros();
-            unsafe { *dst.add(idx) = start + bit; }
-            idx += 1;
-            m &= m - 1;
-        }
-        *n = idx;
+    #[inline]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn emit_mask4(mask: u32, start: u32, dst: *mut u32, n: &mut usize) {
+        if mask == 0 { return; }
+        // SAFETY: a four-bit mask uses the first four offsets only.
+        let offsets = unsafe { _mm_loadl_epi64(super::LANES[mask as usize].as_ptr().cast()) };
+        let packed = _mm_add_epi32(_mm_set1_epi32(start as i32), _mm_cvtepu8_epi32(offsets));
+        unsafe { _mm_storeu_si128(dst.add(*n).cast(), packed); }
+        *n += mask.count_ones() as usize;
     }
 
-    #[inline(always)]
-    unsafe fn emit_mask4(mut m: u32, start: u32, dst: *mut u32, n: &mut usize) {
-        if m == 0 { return; }
-        if m == 0xf {
-            let mut p = unsafe { dst.add(*n) };
-            for i in 0..4u32 {
-                unsafe { *p = start + i; p = p.add(1); }
-            }
-            *n += 4;
-            return;
-        }
-        let mut idx = *n;
-        while m != 0 {
-            let bit = m.trailing_zeros();
-            unsafe { *dst.add(idx) = start + bit; }
-            idx += 1;
-            m &= m - 1;
-        }
-        *n = idx;
-    }
-
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,popcnt")]
     pub(super) unsafe fn filter_cmp_u8(xs: &[u8], base: u32, op: BinaryOp, bound: u8, out: &mut [u32]) -> usize {
         let chunks = xs.len() / 32;
         let mut ptr = xs.as_ptr();
@@ -740,7 +888,7 @@ mod x86 {
         n + scalar_filter_cmp(&xs[chunks * 32..], start, op, bound, &mut out[n..])
     }
 
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,popcnt")]
     pub(super) unsafe fn filter_cmp_i16(xs: &[i16], base: u32, op: BinaryOp, bound: i16, out: &mut [u32]) -> usize {
         let chunks = xs.len() / 16;
         let mut ptr = xs.as_ptr();
@@ -757,16 +905,25 @@ mod x86 {
                 BinaryOp::Lt | BinaryOp::GtEq => _mm256_cmpgt_epi16(vb, v),
                 _ => unreachable!(),
             };
-            let mut m = _mm256_movemask_epi8(cmp) as u32;
+            // Each comparison is either zero or -1. Saturating the
+            // halves to bytes produces one mask bit per input, in order.
+            let bytes = _mm_packs_epi16(_mm256_castsi256_si128(cmp), _mm256_extracti128_si256::<1>(cmp));
+            let mut m = _mm_movemask_epi8(bytes) as u16;
             if invert { m = !m; }
-            unsafe { emit_mask16_even(m, start, dst, &mut n); }
+            if m != 0 {
+                // SAFETY: two groups of eight for sixteen input lanes.
+                unsafe {
+                    emit_mask8(m as u8, start, dst, &mut n);
+                    emit_mask8((m >> 8) as u8, start + 8, dst, &mut n);
+                }
+            }
             ptr = unsafe { ptr.add(16) };
             start += 16;
         }
         n + scalar_filter_cmp(&xs[chunks * 16..], start, op, bound, &mut out[n..])
     }
 
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,popcnt")]
     pub(super) unsafe fn filter_cmp_i32(xs: &[i32], base: u32, op: BinaryOp, bound: i32, out: &mut [u32]) -> usize {
         let chunks = xs.len() / 8;
         let mut ptr = xs.as_ptr();
@@ -785,14 +942,14 @@ mod x86 {
             };
             let mut m = _mm256_movemask_ps(_mm256_castsi256_ps(cmp)) as u32;
             if invert { m = (!m) & 0xff; }
-            unsafe { emit_mask8(m, start, dst, &mut n); }
+            unsafe { emit_mask8(m as u8, start, dst, &mut n); }
             ptr = unsafe { ptr.add(8) };
             start += 8;
         }
         n + scalar_filter_cmp(&xs[chunks * 8..], start, op, bound, &mut out[n..])
     }
 
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,popcnt")]
     pub(super) unsafe fn filter_cmp_i64(xs: &[i64], base: u32, op: BinaryOp, bound: i64, out: &mut [u32]) -> usize {
         let chunks = xs.len() / 4;
         let mut ptr = xs.as_ptr();
@@ -823,6 +980,33 @@ mod x86 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pair_runs_preserve_one_copy_across_lane_and_slice_boundaries() {
+        let a: Vec<_> = (0..267u32).map(|i| i / 31).collect();
+        for width in [1, 2, 7, 16, 31, 32, 33, 64, 257, 512] {
+            let b: Vec<_> = (0..267u32).map(|i| u32::MAX - i / width).collect();
+            for start in [0, 1, 7] {
+                for len in 0..=257 {
+                    let x = &a[start..start + len];
+                    let y = &b[start..start + len];
+                    let values: Vec<_> = x.iter().copied().zip(y.iter().copied()).collect();
+                    let mut base = 0;
+                    let want: Vec<_> = values.chunk_by(|a, b| a == b).map(|run| {
+                        let start = base;
+                        base += run.len();
+                        (start, run.len())
+                    }).collect();
+                    let mut got = Vec::new();
+                    pair_runs(x, y, |at, n| got.push((at, n)));
+                    assert_eq!(got, want);
+                    got.clear();
+                    scan_pairs(x, y, |at, n| got.push((at, n)));
+                    assert_eq!(got, want);
+                }
+            }
+        }
+    }
+
     const OPS: [BinaryOp; 6] = [
         BinaryOp::Eq, BinaryOp::NotEq, BinaryOp::Lt, BinaryOp::LtEq, BinaryOp::Gt, BinaryOp::GtEq,
     ];
@@ -850,6 +1034,47 @@ mod tests {
                 if i == 0 { i64::MIN } else if i == len - 1 { i64::MAX } else { (i as i64).wrapping_mul(1_000_000_007) - 50_000_000_000 }
             }).collect();
             assert_eq!(minmax_i64(&i64s), scalar_minmax(&i64s));
+        }
+    }
+
+    #[test]
+    fn widening_sums_and_counts_cross_accumulator_boundaries() {
+        for len in [0, 1, 15, 16, 63, 64, 127, 8191, 8192, 8193, 16_320, 16_321, 1_000_000, 2_097_137] {
+            let bytes = vec![u8::MAX; len];
+            assert_eq!(sum_u8(&bytes), 255 * len as i64);
+            assert_eq!(count_cmp_u8(&bytes, BinaryOp::Eq, 255), len);
+            assert_eq!(count_cmp_u8(&bytes, BinaryOp::NotEq, 255), 0);
+            for v in [i16::MAX, i16::MIN] {
+                let shorts = vec![v; len];
+                assert_eq!(sum_i16(&shorts), i64::from(v) * len as i64);
+                assert_eq!(count_cmp_i16(&shorts, BinaryOp::Eq, i64::from(v)), len);
+            }
+        }
+        let extremes = [i64::MIN, -1, 0, 1, i64::MAX, 0xffff_ffff, -0x1_0000_0001];
+        for len in [0, 1, 7, 15, 64, 65, 1023, 65_537, 1_000_000] {
+            let input: Vec<_> = extremes.iter().copied().cycle().take(len).collect();
+            assert_eq!(sum_i64(&input), input.iter().copied().map(i128::from).sum::<i128>());
+        }
+    }
+
+    #[test]
+    fn selection_preserves_unsigned_codes_all_masks_and_tail_guards() {
+        for mask in 0..256 {
+            let mut ids = [u32::MAX; 40];
+            for (i, id) in ids.iter_mut().enumerate() {
+                if mask & (1 << (i % 8)) != 0 { *id = 0x8000_0001; }
+            }
+            for neg in [false, true] {
+                let input = &ids[1..38];
+                let mut out = [12345u32; 41];
+                let count = filter_cmp_u32_eq(input, 101, 0x8000_0001, neg, &mut out[2..39]);
+                let expected: Vec<_> = input.iter().enumerate().filter_map(|(i, &v)| {
+                    ((v == 0x8000_0001) != neg).then_some(101 + i as u32)
+                }).collect();
+                assert_eq!(&out[2..2 + count], expected);
+                assert_eq!(&out[..2], &[12345; 2]);
+                assert_eq!(&out[39..], &[12345; 2]);
+            }
         }
     }
 
@@ -939,6 +1164,24 @@ mod tests {
     #[should_panic(expected = "bitsets must have equal lengths")]
     fn bitsets_reject_mismatched_word_counts_before_dispatch() {
         or_popcount_bitsets(&[vec![0; 8], vec![0; 7]]);
+    }
+
+    #[test]
+    fn large_unions_count_each_word_once_with_uneven_tails() {
+        for n in [7, 67, 193] {
+            let words = 41_031;
+            let mut expected = vec![0u64; words];
+            let bits = (0..n).map(|p| {
+                let mut page = vec![0u64; words];
+                for j in (p..words).step_by(29) {
+                    page[j] = 1u64 << ((j + 11 * p) % 64);
+                    expected[j] |= page[j];
+                }
+                page
+            }).collect::<Vec<_>>();
+            let total: i64 = expected.iter().map(|v| i64::from(v.count_ones())).sum();
+            assert_eq!(or_popcount_bitsets(&bits), total);
+        }
     }
 
     #[test]

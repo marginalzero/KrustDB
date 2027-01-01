@@ -2176,6 +2176,36 @@ impl SymFirstPositions {
     }
 }
 
+// A compact dimension can be probed by direct addressing. Validate both
+// extrema before subtracting them and retain the first duplicate, matching
+// the hash path. Build only for joins large enough to amortize the scan.
+fn dense_hits<T: Copy + Ord + Into<i64> + Sync>(keys: &[T], probes: &[T]) -> Option<Vec<Option<usize>>> {
+    if probes.len() < 4096 || keys.len() > probes.len().saturating_mul(2) || keys.len() > u32::MAX as usize {
+        return None;
+    }
+    let lo = keys.iter().copied().min()?.into();
+    let hi = keys.iter().copied().max()?.into();
+    if hi.abs_diff(lo) >= keys.len().saturating_mul(4).min(1 << 24) as u64 { return None; }
+    let domain = (hi - lo) as usize + 1;
+    if !crate::memory::fits_scratch(domain * size_of::<u32>()) { return None; }
+    let mut index = vec![u32::MAX; domain];
+    for (i, &value) in keys.iter().enumerate().rev() {
+        index[(value.into() - lo) as usize] = i as u32;
+    }
+    let mut hits = vec![None; probes.len()];
+    let workers = pool::query_threads(0).min(probes.len() / 32_768).max(1);
+    pool::for_each_chunk_mut(&mut hits, workers, |start, out| {
+        for (slot, &probe) in out.iter_mut().zip(&probes[start..]) {
+            let id = probe.into().wrapping_sub(lo) as u64;
+            if id < domain as u64 {
+                let pos = index[id as usize];
+                if pos != u32::MAX { *slot = Some(pos as usize); }
+            }
+        }
+    });
+    Some(hits)
+}
+
 /// Try a single exact key column. Prefer the column-owned index when admitted.
 /// A declined cache must not force a single probe to materialize every key.
 pub(super) fn exact_first_hits(keys: &Column, probes: &Column) -> Option<Vec<Option<usize>>> {
@@ -2185,6 +2215,14 @@ pub(super) fn exact_first_hits(keys: &Column, probes: &Column) -> Option<Vec<Opt
     if probes.is_empty() {
         return Some(Vec::new());
     }
+    let hits = match (keys, probes) {
+        (Column::Longs(k), Column::Longs(p)) => dense_hits(&k[..], &p[..]),
+        (Column::Ints(k), Column::Ints(p)) => dense_hits(&k[..], &p[..]),
+        (Column::Shorts(k), Column::Shorts(p)) => dense_hits(&k[..], &p[..]),
+        (Column::Bytes(k), Column::Bytes(p)) => dense_hits(&k[..], &p[..]),
+        _ => None,
+    };
+    if hits.is_some() { return hits; }
     // The persistent index has both a row cap and a per-entry workspace allowance.
     const MAX_CACHED_ROWS: usize = 1 << 20;
     let budget = crate::memory::index_budget();
@@ -2342,6 +2380,11 @@ pub(crate) fn in_(x: &Value, y: &Value) -> Result<Value, QError> {
         y if is_atom(y) => Value::from_items(vec![y.clone()]),
         y => y.clone(),
     };
+    if let (Value::List(keys), Value::List(probes)) = (&y, x)
+        && let Some(mask) = short_string_members(probes, keys)
+    {
+        return Ok(Value::Vector(Column::Bools(mask.into())));
+    }
     let count = y.list_count().unwrap_or(0) as i64;
     let member = |p: Value| -> Result<Value, QError> {
         Ok(match p {
@@ -2807,9 +2850,46 @@ fn unique_indices<K: Hash + Eq>(keys: impl Iterator<Item = K>) -> Vec<usize> {
         .collect()
 }
 
+// Within one integer type equality is exact, including the null and
+// infinity bit patterns. Avoid constructing tagged search keys per row.
+// A verified domain also lets the second pass end once all IDs occurred.
+fn integer_first<T: Copy + Ord + Hash + Into<i64> + Sync>(xs: &[T]) -> Vec<usize> {
+    let fallback = || unique_indices(xs.iter().copied());
+    if xs.len() < 1024 { return fallback(); }
+    let limit = (xs.len() / 2).min(1 << 20) as u64;
+    let bounds = |vs: &[T]| (vs.iter().copied().min().unwrap().into(), vs.iter().copied().max().unwrap().into());
+    let (lo, hi): (i64, i64) = bounds(&xs[..128]);
+    if lo.abs_diff(hi) >= limit { return fallback(); }
+    let (lo, hi) = pool::map_chunks(xs.len(), 64, 65_536, pool::query_threads(0), |r| bounds(&xs[r]))
+        .into_iter().reduce(|(a, b), (x, y)| (a.min(x), b.max(y))).unwrap();
+    if lo.abs_diff(hi) >= limit { return fallback(); }
+    let domain = (hi - lo) as usize + 1;
+    let words = domain.div_ceil(64);
+    if !crate::memory::fits_scratch(words * size_of::<u64>()) { return fallback(); }
+    let mut seen = vec![0u64; words];
+    let mut kept = Vec::new();
+    for (i, &v) in xs.iter().enumerate() {
+        let id = (v.into() - lo) as usize;
+        let word = &mut seen[id / 64];
+        let bit = 1 << (id % 64);
+        if *word & bit == 0 {
+            *word |= bit;
+            kept.push(i);
+            if kept.len() == domain { break; }
+        }
+    }
+    kept
+}
+
 /// Indices of the first occurrence of each distinct item.
 fn first_positions(x: &Value) -> Result<Vec<usize>, QError> {
     match x {
+        Value::Vector(Column::Longs(xs) | Column::Timestamps(xs) | Column::Timespans(xs)) => Ok(integer_first(&xs[..])),
+        Value::Vector(Column::Ints(xs) | Column::Dates(xs) | Column::Months(xs) | Column::Minutes(xs)
+            | Column::Seconds(xs) | Column::Times(xs)) => Ok(integer_first(&xs[..])),
+        Value::Vector(Column::Shorts(xs)) => Ok(integer_first(&xs[..])),
+        Value::Vector(Column::Chars(xs) | Column::Bytes(xs)) => Ok(integer_first(&xs[..])),
+        Value::Vector(Column::Bools(xs)) => Ok(integer_first(&xs[..])),
         Value::Vector(Column::Symbols(syms)) if Sym::max_id() <= 262_144 => {
             let domain = Sym::max_id();
             let words = domain.div_ceil(64);
@@ -2923,6 +3003,42 @@ pub(super) fn table_positions(haystack: &Table, probes: &Table) -> Result<Vec<Op
     Ok(row_items(probes).iter().map(|r| position(&rows, r)).collect())
 }
 
+// A small set of short strings is common for categorical filters. Use
+// exact bytes, with a direct lookup for one-byte spellings. If any probe
+// has another type, defer to the usual nested and mixed-list semantics.
+fn short_string_members(probes: &[Value], keys: &[Value]) -> Option<Vec<bool>> {
+    if probes.len() < 1024 || !(1..=32).contains(&keys.len()) { return None; }
+    let mut one = [false; 256];
+    let mut other = FastHashSet::default();
+    let mut lengths = 0u64;
+    for bytes in string_keys(keys, 63)? {
+        if let &[b] = bytes {
+            one[b as usize] = true;
+        } else {
+            lengths |= 1 << bytes.len();
+            other.insert(bytes);
+        }
+    }
+    let threads = pool::query_threads(0);
+    if !crate::memory::fits_scratch(probes.len()) { return None; }
+    let mut parts = pool::map_chunks(probes.len(), 128, 16_384, threads, |r| {
+        let mut mask = Vec::with_capacity(r.len());
+        for v in &probes[r] {
+            let Value::Vector(Column::Chars(bytes)) = v else { return None };
+            let hit = match &bytes[..] {
+                [b] => one[*b as usize],
+                s => s.len() < 64 && lengths & (1 << s.len()) != 0 && other.contains(s),
+            };
+            mask.push(hit);
+        }
+        Some(mask)
+    });
+    if parts.len() == 1 { return parts.pop()?; }
+    let mut mask = Vec::with_capacity(probes.len());
+    for part in parts { mask.extend(part?); }
+    Some(mask)
+}
+
 /// Borrow the original lists. For repeated searches, count the comparisons
 /// already made so early hits don't pay to index the entire right operand.
 fn list_members(probes: &[Value], keys: &[Value]) -> Vec<bool> {
@@ -2970,7 +3086,9 @@ fn members(x: &Value, y: &Value) -> Result<Vec<bool>, QError> {
     }
     let y = if is_atom(y) { Value::from_items(vec![y.clone()]) } else { y.clone() };
     match (x, &y) {
-        (Value::List(probes), Value::List(keys)) => Ok(list_members(probes, keys)),
+        (Value::List(probes), Value::List(keys)) => {
+            Ok(short_string_members(probes, keys).unwrap_or_else(|| list_members(probes, keys)))
+        }
         (Value::Vector(_), Value::Vector(_)) => match in_(x, &y)? {
             Value::Vector(Column::Bools(v)) => Ok(v.to_vec()),
             _ => Err(type_err()),
@@ -3847,6 +3965,55 @@ fn string_groups_use_raw_bytes_and_retain_the_first_value() {
         panic!()
     };
     assert!(d.keys().identical(&distinct(&mixed).unwrap()));
+}
+
+#[test]
+fn dense_first_hits_preserve_missing_values_and_first_duplicates() {
+    let probes: Vec<_> = [i64::MIN, i64::MAX, -4, -3, -2, -1, 0, 1, 2, 3].into_iter().cycle().take(150_011).collect();
+    for keys in [vec![-3, -2, 0, -2, 2], vec![i64::MIN, i64::MIN + 2], vec![i64::MAX]] {
+        let hits = dense_hits(&keys, &probes).unwrap();
+        assert!(hits.iter().zip(&probes).all(|(&hit, p)| hit == keys.iter().position(|k| k == p)));
+    }
+    assert!(dense_hits(&[i64::MIN, i64::MAX], &probes).is_none());
+
+    // Similar-sized inputs use the same bounded direct lookup. Leave
+    // holes, place the origin close to the minimum, and repeat keys.
+    let keys: Vec<_> = (0..160_000).map(|i| i64::MIN + 2 * i).chain([i64::MIN, i64::MIN + 6]).collect();
+    let probes: Vec<_> = (0..320_004).rev().map(|i| i64::MIN + i).collect();
+    let hits = dense_hits(&keys, &probes).unwrap();
+    for (i, hit) in hits.into_iter().rev().enumerate() {
+        assert_eq!(hit, (i < 320_000 && i % 2 == 0).then_some(i / 2));
+    }
+}
+
+#[test]
+fn integer_first_positions_keep_source_order_for_dense_sparse_and_extreme_keys() {
+    for len in [0, 1, 1023, 1024, 131_079] {
+        let mut data: Vec<_> = (0..len).map(|i| i64::from((i * 53) % 103) - 54).collect();
+        let reference = |values: &[i64]| {
+            let value = Value::Vector(Column::Longs(values.to_vec().into()));
+            unique_indices(hash_keys(&simple(&value).unwrap()))
+        };
+        assert_eq!(integer_first(&data), reference(&data));
+        data.extend([i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX, i64::MIN]);
+        assert_eq!(integer_first(&data), reference(&data));
+        let edge: Vec<_> = (0..len).map(|i| i64::MIN + i64::from(i % 7)).collect();
+        assert_eq!(integer_first(&edge), reference(&edge));
+    }
+}
+
+#[test]
+fn short_string_membership_falls_back_for_a_late_mixed_probe() {
+    let chars = |v: &[u8]| Value::Vector(Column::Chars(v.to_vec().into()));
+    let keys = [chars(b""), chars(&[255]), chars(b"abc"), chars(&[1; 63]), chars(b"abc")];
+    let values = [chars(b""), chars(b"abc"), chars(b"ab"), chars(&[255]), chars(&[1; 63]),
+                  chars(&[1; 64]), chars(b"abc\0"), chars("é".as_bytes())];
+    let mut probes: Vec<_> = values.iter().cycle().take(65_537).cloned().collect();
+    let expected: Vec<_> = probes.iter().map(|p| position(&keys, p).is_some()).collect();
+    assert_eq!(short_string_members(&probes, &keys).unwrap(), expected);
+    probes.push(Value::Long(42));
+    assert!(short_string_members(&probes, &keys).is_none());
+    assert!(short_string_members(&probes, &[Value::Long(1)]).is_none());
 }
 
 #[test]

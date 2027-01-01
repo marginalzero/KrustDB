@@ -45,6 +45,61 @@ fn err_kind(db: &mut Database, s: &mut Session, src: &str) -> ErrorKind {
 }
 
 #[test]
+fn non_null_selection_preserves_types_and_resolves_only_plain_columns() {
+    let (mut db, mut s) = fresh();
+    eval(&mut db, &mut s, "n:150011;t:([]a:n#0N 1 0W -0W 3;b:n#\"i\"$0N 0 3 4;c:n#`cat``dog;d:n#0n 0w -0w -0.0 1);valid:{not null x}");
+    for col in ["a", "b", "c", "d"] {
+        same(&mut db, &mut s,
+            &format!("select from t where not null {col}"),
+            &format!("select from t where valid {col}"));
+        same(&mut db, &mut s,
+            &format!("select a,c from t where not null {col},b>1"),
+            &format!("select a,c from t where valid {col},b>1"));
+        same(&mut db, &mut s,
+            &format!("exec i from t where not null {col}"),
+            &format!("exec i from t where valid {col}"));
+    }
+    same(&mut db, &mut s,
+        "select c from t where not null a+d",
+        "select c from t where valid a+d");
+}
+
+#[test]
+fn grouped_median_omits_nulls_only_for_its_own_explicit_mask() {
+    let (mut db, mut s) = fresh();
+    eval(&mut db, &mut s, "t:([]g:0 0 0 1 1 1 2 2;x:0n 6 2 0n 0n 0n 0n 7;y:1 0n 3 3 4 5 0n 0n)");
+    same(&mut db, &mut s,
+        "0!select m:med x where not null x,o:med x,c:count i by g from t",
+        "([]g:`s#0 1 2;m:4 0n 7;o:2 0n 0n;c:3 3 2)");
+    same(&mut db, &mut s,
+        "0!select m:med x where not null x,o:med x,c:count i by g from t where y>0",
+        "([]g:`s#0 1;m:2 0n;o:0n 0n;c:2 3)");
+    same(&mut db, &mut s,
+        "0!select b:med x where not null y by g from t",
+        "([]g:`s#0 1 2;b:0n 0n 0n)");
+}
+
+#[test]
+fn computed_means_preserve_integer_arithmetic_and_filtered_float_order() {
+    let (mut db, mut s) = fresh();
+    eval(&mut db, &mut s, "n:til 262147;a:3+n mod 51;b:1+n mod 13;c:9089123456789+n mod 804;d:4+n mod 19");
+    eval(&mut db, &mut s, "b[where 0=n mod 97]:0N;g:(`a`b`a`c)n mod 4;t:([]g:g;a:a;b:b;c:c;d:d)");
+    for expr in ["c*d", "a-b", "(a*b)+c*d", "c%a", "((a*b)+c*d)%b+d"] {
+        same(&mut db, &mut s, &format!("exec avg {expr} from t"), &format!("avg {expr}"));
+        // Compare to materialized columns so the reference shares no
+        // expression kernel or predicate evaluation with the aggregate.
+        eval(&mut db, &mut s, &format!("v:{expr}"));
+        same(&mut db, &mut s, &format!("exec avg {expr} from t where g=`a"), "avg v where g=`a");
+        same(&mut db, &mut s, &format!("exec avg {expr} from t where a>8,d<17"), "avg v where (a>8)&d<17");
+    }
+    eval(&mut db, &mut s, "a:(0N 0W -0W 0 1 3 -3 9223372036854775806)n mod 8;t:([]a:a;b:b;c:c)");
+    for expr in ["a*b", "(a+b)%c", "c%a", "a-a"] {
+        same(&mut db, &mut s, &format!("exec avg {expr} from t"), &format!("avg {expr}"));
+    }
+    same(&mut db, &mut s, "select z:avg a*b from t where b>900", "([]z:enlist 0n)");
+}
+
+#[test]
 fn grouping_filters_shapes_and_functional_equivalence() {
     let (mut db, mut s) = fresh();
     eval(&mut db, &mut s, "trade:([]sym:`B`A`A;px:20 10 30;qty:3 2 4)");
@@ -181,6 +236,29 @@ fn select_naming_limits_sort_distinct_and_keyed_sources() {
 }
 
 // ---- C.2: fast aggregates, exec shapes, fby, xgroup, ungroup ---------------
+
+#[test]
+fn integer_weighted_groups_preserve_nulls_infinities_and_lane_order() {
+    let (mut db, mut s) = fresh();
+    eval(&mut db, &mut s, "t:([]g:`a`b`a`b`c`c`d`e`f`f;w:1 0N 2 0N 1 -1 0W 0 0 1;v:9007199254740993 4 0N 7 3 6 0 0W -0W 5)");
+    for filter in ["", " where w>0", " where v<8"] {
+        let direct = format!("select a:w wavg v,b:w wsum v,n:count i by g from t{filter}");
+        let reference = format!("select a:{{x wavg y}}[w;v],b:{{x wsum y}}[w;v],n:count i by g from t{filter}");
+        same(&mut db, &mut s, &direct, &reference);
+    }
+    // Cross the parallel scan threshold with repeated groups, 8-row
+    // tails and large cancellation terms that are sensitive to regrouping.
+    eval(&mut db, &mut s, "n:til 131089;t:([]g:n div 20000;k:n mod 3;s:`c`a`b (n div 20000) mod 3;w:131089#1 2 3 4 0N 6 7 8 9;v:131089#9007199254740993 13 -9007199254740993 7 8 2 0N)");
+    for key in ["g", "k", "g,k", "s"] {
+        for filter in ["", " where w>2"] {
+            let direct = format!("-8!select a:w wavg v,b:w wsum v by {key} from t{filter}");
+            let reference = format!("-8!select a:{{x wavg y}}[w;v],b:{{x wsum y}}[w;v] by {key} from t{filter}");
+            same(&mut db, &mut s, &direct, &reference);
+        }
+    }
+    same(&mut db, &mut s, "-8!select a:w wavg v,z:w wsum v,f:first v,l:last v,n:count i by s from t",
+        "-8!select a:{x wavg y}[w;v],z:{x wsum y}[w;v],f:first v,l:last v,n:count i by s from t");
+}
 
 #[test]
 fn grouping_fast_aggs_exec_fby_xgroup_and_ungroup() {

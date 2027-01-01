@@ -768,7 +768,7 @@ fn execute_join(
         _ => 0,
     };
     let mut out = Vec::new();
-    let mut right_matched = vec![false; rrows.len()];
+    let mut right_matched = matches!(kind, JoinKind::Right | JoinKind::Full).then(|| vec![false; rrows.len()]);
 
     let build_row = |l: Option<&[SqlValue]>, r: Option<&[SqlValue]>| -> Result<Vec<SqlValue>, SqlError> {
         let mut combined = Vec::with_capacity(lw + rw + using_len);
@@ -797,7 +797,8 @@ fn execute_join(
         Ok(combined)
     };
 
-    let index = equality::Index::build(lrows, rrows, lw, condition, guard)?;
+    let columns = equality::Columns::extract(condition, lw);
+    let index = equality::Index::build(lrows, rrows, columns.as_ref(), guard)?;
     for lr in lrows {
         guard.check()?;
         let mut l_matched = false;
@@ -811,12 +812,15 @@ fn execute_join(
         });
         for ri in candidates {
             let rr = &rrows[ri];
+            let mut evaluated = None;
             let matched = index.is_some() || match condition {
                 BoundJoinCond::None => true,
                 BoundJoinCond::On(expr) => {
                     let combined = build_row(Some(lr), Some(rr))?;
                     let ctx = EvalCtx::for_row(snapshots, cte_env, outer_frames, Some(&combined), params, clock_ns, guard);
-                    matches!(eval_expr(expr, &ctx)?, SqlValue::Boolean(true))
+                    let ok = matches!(eval_expr(expr, &ctx)?, SqlValue::Boolean(true));
+                    evaluated = Some(combined);
+                    ok
                 }
                 BoundJoinCond::Using(pairs) => {
                     let mut all_eq = true;
@@ -833,8 +837,11 @@ fn execute_join(
             };
             if matched {
                 l_matched = true;
-                right_matched[ri] = true;
-                out.push(build_row(Some(lr), Some(rr))?);
+                if let Some(flags) = &mut right_matched { flags[ri] = true; }
+                out.push(match evaluated {
+                    Some(row) => row,
+                    None => build_row(Some(lr), Some(rr))?,
+                });
                 guard.check_rows(out.len(), lw + rw + using_len)?;
             }
         }
@@ -844,7 +851,7 @@ fn execute_join(
         }
     }
 
-    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+    if let Some(right_matched) = right_matched {
         for (ri, rr) in rrows.iter().enumerate() {
             if !right_matched[ri] {
                 out.push(build_row(None, Some(rr))?);

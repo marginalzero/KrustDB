@@ -15,13 +15,15 @@ pub(super) fn prefix<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], job
     }
     let packed = Packed::build(keys, batches)?;
     let (Piece::Code(first), _) = packed.0.first()? else { return None };
-    let mut allowed = vec![false; 65_536];
+    const WIDTH: usize = 8192;
+    let bucket = |code: u32| code as usize & (WIDTH - 1);
+    let mut allowed = vec![false; WIDTH];
     let mut groups = FastHashMap::default();
     let mut entries = Vec::new();
     for row in jobs.iter().flat_map(Work::iter).take(4096) {
         let k = packed.get(batches, row);
         if let std::collections::hash_map::Entry::Vacant(e) = groups.entry(k) {
-            allowed[first.ids[row.part()][row.offset()] as u16 as usize] = true;
+            allowed[bucket(first.ids[row.part()][row.offset()])] = true;
             e.insert(entries.len());
             entries.push(Entry { hash: mix64(k), row, weight: 0 });
             if entries.len() == cap { break; }
@@ -32,13 +34,9 @@ pub(super) fn prefix<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], job
         let mut counts = vec![0u32; cap];
         let j = &jobs[i];
         let page = &first.ids[j.part];
-        for row in j.iter() {
-            if allowed[page[row.offset()] as u16 as usize]
-                && let Some(&id) = groups.get(&packed.get(batches, row))
-            {
-                counts[id] += 1;
-            }
-        }
+        j.visit_matches(page, |code| allowed[bucket(code)], |row, _| {
+            if let Some(&id) = groups.get(&packed.get(batches, row)) { counts[id] += 1; }
+        });
         counts
     });
     for counts in partial {
@@ -56,9 +54,16 @@ fn mostly_unique(plan: &Plan, batches: &[Batch], parts: &Partitioned<impl Stored
     if !(8192..=524_288).contains(&n) || parts.exact || !plan.keys.iter().all(|key| matches!(key, Scalar::Number(..) | Scalar::Code(..))) {
         return None;
     }
-    // The partitioner uses low bits. Probe with higher bits so one
-    // partition can still address the whole array. Keep the table L2-resident.
-    let words = (n / 8).max(64).next_power_of_two();
+    // The partitioner uses low bits. The next bits address a bounded
+    // bitmap, trading up to 1 MiB per worker for fewer false repetitions.
+    let workers = parts.slots.min(pool::query_threads(0));
+    let preferred = (n / 2).next_power_of_two().min(65_536);
+    let words = if crate::memory::fits_scratch(preferred * size_of::<(u64, u64)>() * workers) {
+        preferred
+    } else {
+        // A smaller filter is still exact and avoids a full group table.
+        (n / 8).next_power_of_two()
+    };
     let mut flags = vec![(0u64, 0u64); words];
     let bucket = |hash: u64| ((hash >> 22) as usize & (words - 1), 1u64 << ((hash >> 16) & 63));
     let mut duplicates = 0;
@@ -100,13 +105,32 @@ pub(super) fn wide_pairs<'a>(
         return Ok(None);
     }
     let rows = jobs.iter().map(|j| j.range.len()).sum::<usize>();
-    let slots = rows.div_ceil(65_536).clamp(1, 1024).next_power_of_two();
+    // Small filtered inputs can still have thousands of distinct pairs.
+    // Give those reductions enough independent buckets for the pool,
+    // without multiplying the fan-out for large unfiltered scans.
+    let target = pool::query_threads(0).saturating_mul(4).min(rows / 4096);
+    let slots = rows.div_ceil(65_536).max(target).clamp(1, 1024).next_power_of_two();
+    // A wide pair can hold 16 bytes of keys and eight bytes of temporary
+    // row references per row. For short pages under memory pressure, pay
+    // for more passes instead of keeping every reference at once.
+    let cap = plan.skip + plan.take;
+    let parts = if Archive::needs_bounded_scan(rows, store.memory_target) && cap <= 128 {
+        bounded_pairs([a, b], plan, batches, jobs, slots.max(2), cap)
+    } else {
+        pair_pages([a, b], batches, jobs, slots, 0, slots)
+    };
+    counts(store, plan, batches, &parts, deferred, sizes)
+}
+
+fn pair_pages(
+    [a, b]: [&Scalar; 2], batches: &[Batch], jobs: &[Work], slots: usize, start: usize, width: usize,
+) -> Partitioned<Tagged> {
     let mask = slots - 1;
     let pages = pool::collect_parallel(jobs.len(), |p| {
         let job = &jobs[p];
         let batch = &batches[job.part];
         let cap = job.range.len().div_ceil(slots);
-        let mut parts: Vec<Vec<Tagged>> = (0..slots).map(|_| Vec::with_capacity(cap + cap / 8)).collect();
+        let mut parts: Vec<Vec<Tagged>> = (0..width).map(|_| Vec::with_capacity(cap + cap / 8)).collect();
         enum Slice<'b> {
             Byte(&'b [u8]),
             Short(&'b [i16]),
@@ -126,9 +150,19 @@ pub(super) fn wide_pairs<'a>(
         };
         #[inline(always)]
         fn scatter<FA: Fn(usize) -> u64, FB: Fn(usize) -> u64>(
-            job: &Work, mask: usize, parts: &mut [Vec<Tagged>], fa: FA, fb: FB,
+            job: &Work, mask: usize, start: usize, parts: &mut [Vec<Tagged>], fa: FA, fb: FB,
         ) {
             let part = job.part;
+            if parts.len() != mask + 1 {
+                for row in job.iter() {
+                    let i = row.offset();
+                    let hash = crate::fast_hash::mix128((fa(i) as u128) << 64 | fb(i) as u128);
+                    if let Some(page) = parts.get_mut((hash as usize & mask).wrapping_sub(start)) {
+                        page.push(Tagged((hash >> 16) as u32, row));
+                    }
+                }
+                return;
+            }
             if let Some(rows) = &job.rows {
                 for &off in &rows[job.range.clone()] {
                     let i = off as usize;
@@ -145,11 +179,11 @@ pub(super) fn wide_pairs<'a>(
         macro_rules! dispatch_b {
             ($fa:expr, $sb:expr) => {
                 match $sb {
-                    Slice::Byte(v) => scatter(job, mask, &mut parts, $fa, |i| u64::from(v[i])),
-                    Slice::Short(v) => scatter(job, mask, &mut parts, $fa, |i| i64::from(v[i]) as u64),
-                    Slice::Int(v) => scatter(job, mask, &mut parts, $fa, |i| i64::from(v[i]) as u64),
-                    Slice::Long(v) => scatter(job, mask, &mut parts, $fa, |i| v[i] as u64),
-                    Slice::Code(v) => scatter(job, mask, &mut parts, $fa, |i| u64::from(v[i])),
+                    Slice::Byte(v) => scatter(job, mask, start, &mut parts, $fa, |i| u64::from(v[i])),
+                    Slice::Short(v) => scatter(job, mask, start, &mut parts, $fa, |i| i64::from(v[i]) as u64),
+                    Slice::Int(v) => scatter(job, mask, start, &mut parts, $fa, |i| i64::from(v[i]) as u64),
+                    Slice::Long(v) => scatter(job, mask, start, &mut parts, $fa, |i| v[i] as u64),
+                    Slice::Code(v) => scatter(job, mask, start, &mut parts, $fa, |i| u64::from(v[i])),
                 }
             };
         }
@@ -163,7 +197,31 @@ pub(super) fn wide_pairs<'a>(
         }
         parts
     });
-    counts(store, plan, batches, &Partitioned { slots, pages, exact: false }, deferred, sizes)
+    Partitioned { slots: width, pages, exact: false }
+}
+
+// Equal pairs always occupy the same slot and therefore the same pass.
+// A global top-k entry must be in its pass's top k. Keep the entire
+// originating slot, including ties and collisions, for the normal exact
+// reduction and measure replay. Apply OFFSET only after the global merge.
+fn bounded_pairs(
+    [a, b]: [&Scalar; 2], plan: &Plan, batches: &[Batch], jobs: &[Work], slots: usize, cap: usize,
+) -> Partitioned<Tagged> {
+    let width = slots / 2;
+    let desc = plan.order[0].1;
+    let mut retained = vec![vec![Vec::new(); slots]; jobs.len()];
+    for start in (0..slots).step_by(width) {
+        let mut pass = pair_pages([a, b], batches, jobs, slots, start, width);
+        let best = best_counts(plan, batches, &pass, desc, cap, 0);
+        let mut keep = vec![false; width];
+        for e in best { keep[e.hash as usize & (width - 1)] = true; }
+        for (input, output) in pass.pages.iter_mut().zip(&mut retained) {
+            for (i, bucket) in input.iter_mut().enumerate() {
+                if keep[i] { output[start + i] = std::mem::take(bucket); }
+            }
+        }
+    }
+    Partitioned { slots, pages: retained, exact: false }
 }
 
 fn can_gather_deferred(store: &Archive, plan: &Plan, deferred: &[usize]) -> bool {
@@ -188,7 +246,11 @@ fn can_gather_deferred(store: &Archive, plan: &Plan, deferred: &[usize]) -> bool
 fn exact_groups(parts: &Partitioned<impl Stored>, slot: usize) -> Vec<Entry> {
     let n = parts.len(slot);
     if n == 0 { return Vec::new(); }
-    let mut cap = n.clamp(128, 16_384).next_power_of_two();
+    // Start closer to the observed partition size to avoid redistributing
+    // a full table. Keep the smaller start for constrained workspaces.
+    let workers = parts.slots.min(pool::query_threads(0));
+    let limit = if crate::memory::fits_scratch(workers * (1 << 20)) { 65_536 } else { 16_384 };
+    let mut cap = n.clamp(128, limit).next_power_of_two();
     let mut table = vec![Entry { hash: 0, row: Row::default(), weight: 0 }; cap];
     let mut mask = cap - 1;
     let mut used = 0usize;
@@ -357,6 +419,106 @@ pub(super) fn counts<'a>(
     Ok(Some(reduce(plan, batches, replay.entries(plan, batches, parts), n, parts.exact)))
 }
 
+fn packed_width(rows: usize) -> usize {
+    rows.div_ceil(20).clamp(131_072, 4_194_304).next_power_of_two()
+}
+
+// A component can be frequent while each combination is rare. For
+// wider packed keys count buckets of the complete tuple instead. A byte
+// per bucket bounds the working set. Every saturated bucket must survive
+// the cutoff, so an omitted bucket's byte is always its exact row count.
+fn packed_candidates(packed: &Packed<'_>, batches: &[Batch], jobs: &[Work], n: usize) -> Option<(Vec<Work>, u32)> {
+    let width = packed_width(n);
+    let threads = pool::query_threads(0).min(jobs.len()).min((64 << 20) / width);
+    let bytes = width.saturating_mul(threads);
+    if !crate::memory::fits_scratch(bytes) { return None; }
+    let shift = 64 - width.ilog2();
+    let bucket = |key: u64| (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
+    let partial = pool::collect_parallel(threads, |t| {
+        let mut counts = vec![0u8; width];
+        for job in jobs[t..].iter().step_by(threads) {
+            packed.visit(batches, job, |_, key| {
+                let count = &mut counts[bucket(key)];
+                *count = count.saturating_add(1);
+            });
+        }
+        counts
+    });
+    let mut iter = partial.into_iter();
+    let mut counts = iter.next()?;
+    for page in iter {
+        for (a, &b) in counts.iter_mut().zip(&page) { *a = a.saturating_add(b); }
+    }
+
+    let mut histogram = [0usize; 256];
+    for &count in &counts { histogram[count as usize] += 1; }
+    let mut keep = 0;
+    let cutoff = (2..=255).rev().find(|&i| {
+        keep += histogram[i];
+        keep >= width / 256
+    })? as u8;
+    let selected = pool::collect_parallel(jobs.len(), |i| {
+        let job = &jobs[i];
+        let mut rows = Vec::with_capacity(job.range.len() / 64);
+        packed.visit(batches, job, |row, key| {
+            if counts[bucket(key)] >= cutoff { rows.push(row.offset() as u32); }
+        });
+        Work { part: job.part, range: 0..rows.len(), rows: Some(std::sync::Arc::new(rows)) }
+    });
+    Some((selected, u32::from(cutoff - 1)))
+}
+
+fn component_candidates(ids: &super::Codes, jobs: &[Work], n: usize, k: usize, by_distinct: bool) -> Option<(Vec<Work>, u32)> {
+    let width = (n / 64).clamp(65_536, 1_048_576).next_power_of_two();
+    let keep = if by_distinct { (k * 8).max(64) } else { width / 128 };
+    let (order, threshold) = dense::candidates(ids, jobs, width, keep, k)?;
+    let mut allowed = vec![false; width];
+    for i in order { allowed[i] = true; }
+    let subset = pool::collect_parallel(jobs.len(), |i| {
+        let j = &jobs[i];
+        let page = &ids.ids[j.part];
+        let mut rows = Vec::with_capacity(j.range.len() / 64);
+        j.visit_matches(page, |code| allowed[code as usize & (width - 1)], |row, _| {
+            rows.push(row.offset() as u32);
+        });
+        Work { part: j.part, range: 0..rows.len(), rows: Some(std::sync::Arc::new(rows)) }
+    });
+    Some((subset, threshold))
+}
+
+/// Reduce the rows retained for later measure replay. Every tuple hashes
+/// to a single component bucket. If the kth exact count is strictly above
+/// the largest omitted bucket, no winner or boundary tie can be missing.
+/// Keep individual rows so sums and averages see every contributing value.
+pub(super) fn replay_candidates(
+    keys: &[Scalar], plan: &Plan, batches: &[Batch], jobs: &[Work],
+) -> Option<Partitioned> {
+    let &[(index, true)] = plan.order.as_slice() else { return None; };
+    let k = plan.skip.saturating_add(plan.take);
+    if keys.len() < 2 || plan.fields[index] != Field::Count || plan.having.is_some()
+        || !(1..=64).contains(&k) || !keys.iter().all(|x| matches!(x, Scalar::Code(..) | Scalar::Number(..)))
+    {
+        return None;
+    }
+    let n: usize = jobs.iter().map(|j| j.range.len()).sum();
+    if n < 1_000_000 { return None; }
+    let (subset, threshold) = match keys.iter().filter_map(|key| codes(key, batches)).max_by_key(|c| c.len) {
+        Some(ids) if ids.len >= 65_536 => component_candidates(ids, jobs, n, k, false)?,
+        None if keys.len() == 2 => {
+            // A raw pair may fit exactly in a single word. Its full
+            // histogram obeys the same upper bound as a component.
+            let packed = Packed::build(keys, batches)?;
+            if packed.1 < 16 { return None; }
+            packed_candidates(&packed, batches, jobs, n)?
+        }
+        _ => return None,
+    };
+    if subset.iter().map(|j| j.range.len()).sum::<usize>() > n / 2 { return None; }
+    let parts = partition(keys, batches, &subset, None, false);
+    let best = best_counts(plan, batches, &parts, true, k, 0);
+    (best.len() == k && best.iter().all(|e| e.weight > threshold)).then_some(parts)
+}
+
 /// Neither the frequency of a compound key nor the distinct count in a
 /// group can exceed the frequency of a component. Rank only promising
 /// buckets, but fall back if any omitted bucket could tie the last winner.
@@ -371,35 +533,69 @@ pub(super) fn narrow<'a>(keys: &[Scalar], plan: &Plan, batches: &'a [Batch], job
     let n: usize = jobs.iter().map(|j| j.range.len()).sum();
     let ids = keys.iter().filter_map(|key| codes(key, batches)).max_by_key(|c| c.len)?;
     if n < 1_000_000 || ids.len < 65_536 { return None; }
-    let width = (n / 64).clamp(65_536, 1_048_576).next_power_of_two();
-    let keep = if by_distinct { (k * 8).max(64) } else { width / 128 };
-    let (order, threshold) = dense::candidates(ids, jobs, width, keep, k)?;
-    let mut allowed = vec![false; width];
-    for i in order { allowed[i] = true; }
-    let subset = pool::collect_parallel(jobs.len(), |i| {
-        let j = &jobs[i];
-        let page = &ids.ids[j.part];
-        let rows: Vec<u32> = j.iter()
-            .filter(|row| allowed[page[row.offset()] as usize & (width - 1)])
-            .map(|row| row.offset() as u32).collect();
-        Work { part: j.part, range: 0..rows.len(), rows: Some(std::sync::Arc::new(rows)) }
-    });
-    if subset.iter().map(|j| j.range.len()).sum::<usize>() > n / 2 { return None; }
-    let parts = partition(keys, batches, &subset, None, by_frequency);
-    let best = if by_distinct {
-        let winners = pool::collect_parallel(parts.slots, |slot| {
-            reduce(plan, batches, parts.entries(slot), parts.len(slot), parts.exact)
-        });
-        let mut best: Vec<_> = winners.into_iter().flatten().collect();
-        take_best(&mut best, k, |a, b| {
-            b.values[index].compare(a.values[index]).then(a.row.cmp(&b.row))
-        });
-        best
-    } else {
-        let entries = best_counts(plan, batches, &parts, true, k, 0);
-        reduce(plan, batches, entries.into_iter(), k, parts.exact)
+    let verify = |(subset, threshold): (Vec<Work>, u32)| {
+        if subset.iter().map(|j| j.range.len()).sum::<usize>() > n / 2 { return None; }
+        let parts = partition(keys, batches, &subset, None, by_frequency);
+        let best = if by_distinct {
+            let winners = pool::collect_parallel(parts.slots, |slot| {
+                reduce(plan, batches, parts.entries(slot), parts.len(slot), parts.exact)
+            });
+            let mut best: Vec<_> = winners.into_iter().flatten().collect();
+            take_best(&mut best, k, |a, b| {
+                b.values[index].compare(a.values[index]).then(a.row.cmp(&b.row))
+            });
+            best
+        } else {
+            let entries = best_counts(plan, batches, &parts, true, k, 0);
+            reduce(plan, batches, entries.into_iter(), k, parts.exact)
+        };
+        (best.len() == k && best.iter().all(|row| {
+            matches!(row.values[index], Metric::Cell(Cell::Number(n)) if n > i128::from(threshold))
+        })).then_some(best)
     };
-    (best.len() == k && best.iter().all(|row| {
-        matches!(row.values[index], Metric::Cell(Cell::Number(n)) if n > i128::from(threshold))
-    })).then_some(best)
+    if by_frequency && keys.len() >= 3 && let Some(packed) = Packed::build(keys, batches) {
+        // Once the full-key histogram exceeds a MiB per worker, first
+        // try the cheaper single-column scan. Highly skewed groups can
+        // already be proved there. Inconclusive bounds never drop ties.
+        if packed_width(n) > 1 << 20
+            && let Some(best) = component_candidates(ids, jobs, n, k, false).and_then(verify)
+        {
+            return Some(best);
+        }
+        packed_candidates(&packed, batches, jobs, n).and_then(verify)
+    } else {
+        component_candidates(ids, jobs, n, k, by_distinct).and_then(verify)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::Codes;
+    use std::sync::Arc;
+
+    #[test]
+    fn packed_cutoff_keeps_saturated_buckets_and_all_occurrences_of_possible_winners() {
+        let values: Vec<u32> = (0..32_768).map(|i| if i < 800 { 0 } else { i / 4 }).collect();
+        let codes = Codes { ids: vec![values], len: 8192, empty: None, dense_domain: true };
+        let packed = Packed(vec![(Piece::Code(&codes), 0), (Piece::Code(&codes), 13)], 26);
+        let rows: Vec<u32> = (16_384..32_768).step_by(2).collect();
+        let jobs = [
+            Work { part: 0, range: 0..16_384, rows: None },
+            Work { part: 0, range: 0..rows.len(), rows: Some(Arc::new(rows)) },
+        ];
+        let count = |jobs: &[Work]| {
+            let mut bins = vec![0u32; codes.len];
+            for row in jobs.iter().flat_map(Work::iter) { bins[codes.ids[0][row.offset()] as usize] += 1; }
+            bins
+        };
+        let (subset, threshold) = packed_candidates(&packed, &[], &jobs, 24_576).unwrap();
+        let all = count(&jobs);
+        let kept = count(&subset);
+        assert_eq!(kept[0], 800);
+        assert!(kept.iter().skip(200).any(|&n| n == 0));
+        for (n, got) in all.into_iter().zip(kept) {
+            assert!(n == got || (n <= threshold && got == 0));
+        }
+    }
 }

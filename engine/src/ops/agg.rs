@@ -52,6 +52,44 @@ impl<const N: usize> FloatSums<N> {
         self.count += 1;
     }
 
+    #[inline]
+    pub(crate) fn push_long_pair(&mut self, x: i64, y: i64, terms: impl Fn(f64, f64) -> [f64; N]) {
+        if num::is_ordinary_i64(x) && num::is_ordinary_i64(y) {
+            self.push(terms(x as f64, y as f64));
+        } else if x != i64::MIN && y != i64::MIN {
+            let convert = |v| num::as_float(v, i64::MIN, i64::MAX);
+            self.push(terms(convert(x), convert(y)));
+        }
+    }
+
+    // Keep q's eight-lane cycle over accepted pairs. Widen both inputs
+    // before any arithmetic, including when a product would overflow i64.
+    pub(crate) fn add_long_pairs(&mut self, x: &[i64], y: &[i64], terms: impl Fn(f64, f64) -> [f64; N]) {
+        debug_assert_eq!(x.len(), y.len());
+        const BLOCK: usize = 128;
+        let (a, tail_a) = x.as_chunks::<BLOCK>();
+        let (b, tail_b) = y.as_chunks::<BLOCK>();
+        for (xs, ys) in a.iter().zip(b) {
+            let ordinary = |block: &[i64; BLOCK]| block.iter().fold(true, |ok, &v| ok & num::is_ordinary_i64(v));
+            if self.count.is_multiple_of(8) && ordinary(xs) && ordinary(ys) {
+                let mut lanes = self.lanes;
+                for base in (0..BLOCK).step_by(8) {
+                    for i in 0..8 {
+                        let pair = terms(xs[base + i] as f64, ys[base + i] as f64);
+                        for (lane, value) in lanes.iter_mut().zip(pair) {
+                            lane[i] += value;
+                        }
+                    }
+                }
+                self.lanes = lanes;
+                self.count += BLOCK;
+            } else {
+                for i in 0..BLOCK { self.push_long_pair(xs[i], ys[i], &terms); }
+            }
+        }
+        for (&x, &y) in tail_a.iter().zip(tail_b) { self.push_long_pair(x, y, &terms); }
+    }
+
     /// Append one physical partial in catalog order. Rotating by the
     /// accepted count preserves the existing partition merge order.
     #[inline]
@@ -552,9 +590,14 @@ fn column_aggregate(op: Builtin, s: &Simple) -> Result<Value, QError> {
             Ok(Value::Float(if n == 0 { f64::NAN } else { num::canonical(total / n as f64) }))
         }
         Builtin::Med => {
-            if let Column::Floats(xs) = c {
-                return Ok(Value::Float(super::reduce::median_f64_slice(xs, crate::pool::query_threads(0))));
-            }
+            let threads = crate::pool::query_threads(0);
+            let median = match c {
+                Column::Floats(xs) => Some(super::reduce::median_f64_slice(xs, threads)),
+                Column::Longs(xs) => super::reduce::compact_median(xs, i64::MIN, i64::MAX, threads),
+                Column::Ints(xs) => super::reduce::compact_median(xs, i32::MIN, i32::MAX, threads),
+                _ => None,
+            };
+            if let Some(value) = median { return Ok(Value::Float(value)); }
             let mut v = num::floats(c).ok_or_else(type_err)?;
             if v.is_empty() {
                 return Ok(Value::Float(f64::NAN));
@@ -1319,6 +1362,12 @@ impl Pairs<'_> {
         sums: &mut FloatSums<N>,
         terms: impl Fn(f64, f64) -> [f64; N],
     ) {
+        if !self.x_atom && !self.y_atom
+            && let (num::FloatSlice::Long(x), num::FloatSlice::Long(y)) = (self.x, self.y)
+        {
+            sums.add_long_pairs(x, y, terms);
+            return;
+        }
         const BLOCK: usize = 128;
         let mut a = [0.0; BLOCK];
         let mut b = [0.0; BLOCK];

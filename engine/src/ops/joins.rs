@@ -1,5 +1,6 @@
 //! Relational and temporal joins: `lj`, `ljf`, `ij`, `ijf`, `pj`, `uj`, `ej`,
 //! `aj`, `aj0`, `asof`, `wj`, and `wj1`.
+mod ordered;
 mod positions;
 use super::{atom_is_null, dict, dyad, items, length, order, type_err};
 use crate::{
@@ -607,21 +608,24 @@ pub(crate) fn inner_join(left: &Value, right: &Value, overwrite_nulls: bool) -> 
         right_key_cols.push(rcol);
     }
     let matches = match_first_positions(&left_key_cols, ltable.row_count(), &right_key_cols, rk.row_count())?;
+    // Inner joins have no missing right rows. Build the two gather
+    // vectors once, regardless of the number of columns in the result.
     let mut kept_left = Vec::new();
     let mut kept_right = Vec::new();
     for (l, m) in matches.into_iter().enumerate() {
         if let Some(r) = m {
             kept_left.push(l);
-            kept_right.push(Some(r));
+            kept_right.push(r);
         }
     }
     let mut out_cols: Vec<(String, Column)> = ltable.select_rows(&kept_left).columns().to_vec();
+    let mut replacements = None;
     for (name, rcol) in rv.columns() {
         if let Some((_, existing)) = out_cols.iter_mut().find(|(n, _)| n == name) {
-            *existing = merge_column_lj(existing, rcol, &kept_right, overwrite_nulls)?;
+            let matches = replacements.get_or_insert_with(|| kept_right.iter().copied().map(Some).collect::<Vec<_>>());
+            *existing = merge_column_lj(existing, rcol, matches, overwrite_nulls)?;
         } else {
-            let right_idx: Vec<usize> = kept_right.iter().map(|r| r.expect("matched")).collect();
-            out_cols.push((name.clone(), rcol.select_rows(&right_idx)));
+            out_cols.push((name.clone(), rcol.select_rows(&kept_right)));
         }
     }
     rekey(out_cols, key_count)
@@ -1098,6 +1102,24 @@ fn find_asof_matches(
 
     let n = ltable.row_count();
     let threads = crate::pool::query_threads(0);
+    if let Some(keys) = match (l_eq.as_slice(), r_eq.as_slice()) {
+        ([], []) => Some(None),
+        ([Column::Symbols(l)], [Column::Symbols(r)]) => Some(Some((&l[..], &r[..]))),
+        _ => None,
+    } {
+        let merged = match (l_time, r_time) {
+            (Column::Longs(l), Column::Longs(r))
+            | (Column::Timestamps(l), Column::Timestamps(r))
+            | (Column::Timespans(l), Column::Timespans(r)) => ordered::merge(&l[..], &r[..], keys, threads),
+            (Column::Ints(l), Column::Ints(r)) | (Column::Months(l), Column::Months(r))
+            | (Column::Dates(l), Column::Dates(r)) | (Column::Minutes(l), Column::Minutes(r))
+            | (Column::Seconds(l), Column::Seconds(r)) | (Column::Times(l), Column::Times(r)) => {
+                ordered::merge(&l[..], &r[..], keys, threads)
+            }
+            _ => None,
+        };
+        if let Some(hits) = merged { return Ok(hits); }
+    }
     if eq_names.is_empty() {
         let all = 0..rtable.row_count();
         if threads > 1 && n >= 16_384 {
@@ -1134,6 +1156,16 @@ fn find_asof_matches(
     }
 
     let index = positions::TemporalGroups::build(&l_eq, &r_eq, rtable.row_count())?;
+    if let positions::TemporalGroups::SymbolParted(_, ranges) = &index
+        && let Some(groups) = ranges.as_ref()
+        && let ([Column::Symbols(ls)], [Column::Symbols(rs)]) = (l_eq.as_slice(), r_eq.as_slice())
+        && let (Column::Longs(left), Column::Longs(right))
+            | (Column::Timestamps(left), Column::Timestamps(right))
+            | (Column::Timespans(left), Column::Timespans(right)) = (l_time, r_time)
+        && let Some(hits) = ordered::parted(left, right, ls, rs, groups, threads)
+    {
+        return Ok(hits);
+    }
     // Several trades can share an instrument and timestamp. Reuse only
     // exact adjacent probes, including misses. Each chunk starts uncached.
     // Sample only to choose the loop. Unique timestamps otherwise pay for

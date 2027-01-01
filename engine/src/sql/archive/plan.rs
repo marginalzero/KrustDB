@@ -7,6 +7,7 @@ use crate::sql::{SqlField, SqlType, ast::*, parser};
 pub(super) enum Scalar {
     // Internal equality key. Never used for sorting by value or emitted directly.
     Code(usize, i64),
+    ConditionalCode { checks: Vec<(usize, i64)>, col: usize, empty: u32 },
     Number(usize, i64),
     Literal(i64),
     Text(usize),
@@ -27,10 +28,20 @@ impl Scalar {
             Self::Literal(_) => {}
             Self::Number(c, _) | Self::Code(c, _) | Self::Text(c) | Self::Length(c) | Self::Minute(c)
             | Self::TruncateMinute(c) | Self::Host(c) => out.push(*c),
-            Self::Conditional(conditions, c) => {
+            Self::Conditional(conditions, c) | Self::ConditionalCode { checks: conditions, col: c, .. } => {
                 out.extend(conditions.iter().map(|p| p.0));
                 out.push(*c);
             }
+        }
+    }
+
+    // Exclude encoded inputs that are already resident. A conditional
+    // key still evaluates its predicates against the physical columns.
+    pub(super) fn physical_inputs(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Code(..) => {}
+            Self::ConditionalCode { checks, .. } => out.extend(checks.iter().map(|p| p.0)),
+            _ => self.inputs(out),
         }
     }
 }
@@ -83,6 +94,21 @@ pub(super) struct Plan {
     pub(super) skip: usize,
     pub(super) take: usize,
     pub(super) aggregate: bool,
+}
+
+impl Plan {
+    // In input order, seeing k different values of any one component
+    // proves that at least k tuples have already appeared.
+    pub(super) fn prefix_key(&self) -> Option<&Scalar> {
+        if self.keys.len() < 2 || !self.filters.is_empty() || !self.order.is_empty() || self.having.is_some()
+            || !(1..=128).contains(&self.skip.saturating_add(self.take))
+            || !self.fields.iter().all(|f| matches!(f, Field::Key(_) | Field::Count))
+            || !self.keys.iter().all(|k| matches!(k, Scalar::Number(..) | Scalar::Text(_)))
+        {
+            return None;
+        }
+        self.keys.first()
+    }
 }
 
 fn number(e: &Expr) -> Result<i64> {

@@ -483,51 +483,86 @@ impl Directory {
         block.codec.decode(payload, self.expected(index))
     }
 
-    /// Decode plain Zstandard columns directly into the final image. Each
+    // Decode consecutive plain blocks into their final positions. Both
+    // callers check the frame codecs and the physical input range first.
+    fn column_blocks(&self, first: usize, origin: u64, input: &[u8], target: &mut [u8]) -> io::Result<()> {
+        let mut decoder = (self.options.codec == Codec::Zstd).then(zstd::bulk::Decompressor::new)
+            .transpose().map_err(|_| defect(Defect::Block))?;
+        for (i, dst) in target.chunks_mut(self.options.block_size()).enumerate() {
+            let block = self.blocks[first + i];
+            let at = (block.offset - origin) as usize;
+            let src = &input[at..at + block.len as usize];
+            if block.codec == Codec::Raw {
+                if src.len() != dst.len() { return Err(defect(Defect::Block)); }
+                dst.copy_from_slice(src);
+            } else {
+                let got = match &mut decoder {
+                    Some(zstd) => zstd.decompress_to_buffer(src, dst),
+                    None => lz4::block::decompress_to_buffer(src, Some(dst.len() as i32), dst),
+                }.map_err(|_| defect(Defect::Block))?;
+                if got != dst.len() { return Err(defect(Defect::Block)); }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode plain Zstandard and LZ4 blocks into the final image. Each
     /// task owns whole blocks of one already pinned mapping. Keep allocation
     /// bounded even if a damaged file advertises a huge logical extent.
-    fn zstd_image(&self, bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        if self.options.encrypt || self.options.codec != Codec::Zstd
-            || !(512 * 1024..=64 * 1024 * 1024).contains(&self.logical)
+    fn column_image(&self, bytes: &[u8], output: &mut Vec<u8>, limit: u64) -> io::Result<bool> {
+        if self.options.encrypt || !matches!(self.options.codec, Codec::Zstd | Codec::Lz4)
+            || !(512 * 1024..=limit).contains(&self.logical)
             || !crate::memory::fits_scratch(self.logical as usize)
-            || self.blocks.iter().any(|b| b.encrypted || !matches!(b.codec, Codec::Raw | Codec::Zstd))
+            || self.blocks.iter().any(|b| b.encrypted || (b.codec != Codec::Raw && b.codec != self.options.codec))
         {
-            return Ok(None);
+            return Ok(false);
         }
         let n = self.logical as usize;
-        let mut output = Vec::new();
-        if output.try_reserve_exact(n).is_err() {
-            return Ok(None);
+        if n > output.capacity() {
+            output.clear();
+            if output.try_reserve_exact(n).is_err() { return Ok(false); }
         }
-        output.resize(n, 0);
         let size = self.options.block_size();
         let workers = crate::pool::query_threads(0).min(n.div_ceil(512 * 1024));
+        // Column scans often run inside the pool already. A serial decode
+        // needs one context and no task slots. The Zstandard writer only
+        // exposes initialized bytes, so there is no need to zero the entire
+        // column before overwriting it. Verify each block before advancing.
+        if self.options.codec == Codec::Zstd && (workers == 1 || self.blocks.len() == 1 || !crate::pool::can_split()) {
+            let mut decoder = zstd::bulk::Decompressor::new().map_err(|_| defect(Defect::Block))?;
+            output.clear();
+            for (i, block) in self.blocks.iter().enumerate() {
+                let expected = self.expected(i);
+                let at = block.offset as usize;
+                let src = &bytes[at..at + block.len as usize];
+                if block.codec == Codec::Raw {
+                    if src.len() != expected { return Err(defect(Defect::Block)); }
+                    output.extend_from_slice(src);
+                } else {
+                    let pos = output.len() as u64;
+                    let mut dst = io::Cursor::new(&mut *output);
+                    dst.set_position(pos);
+                    let got = decoder.decompress_to_buffer(src, &mut dst).map_err(|_| defect(Defect::Block))?;
+                    if got != expected { return Err(defect(Defect::Block)); }
+                }
+            }
+            debug_assert_eq!(output.len(), n);
+            return Ok(true);
+        }
+        output.resize(n, 0);
         let step = self.blocks.len().div_ceil(workers);
         // The pool accepts a shared closure. One uncontended lock per task
         // gives it an exclusive slice without raw pointers or a second copy.
         let pieces: Vec<_> = output.chunks_mut(step * size).map(Mutex::new).collect();
-        let parts = crate::pool::collect_parallel(pieces.len(), |task| -> io::Result<()> {
-            let mut decoder = zstd::bulk::Decompressor::new().map_err(|_| defect(Defect::Block))?;
+        let parts = crate::pool::collect_parallel(pieces.len(), |task| {
             let mut target = lock(&pieces[task]);
-            for (i, dst) in target.chunks_mut(size).enumerate() {
-                let block = self.blocks[task * step + i];
-                let at = block.offset as usize;
-                let src = &bytes[at..at + block.len as usize];
-                if block.codec == Codec::Raw {
-                    if src.len() != dst.len() { return Err(defect(Defect::Block)); }
-                    dst.copy_from_slice(src);
-                } else {
-                    let got = decoder.decompress_to_buffer(src, dst).map_err(|_| defect(Defect::Block))?;
-                    if got != dst.len() { return Err(defect(Defect::Block)); }
-                }
-            }
-            Ok(())
+            self.column_blocks(task * step, 0, bytes, &mut target)
         });
         for part in parts {
             part?;
         }
         drop(pieces);
-        Ok(Some(output))
+        Ok(true)
     }
 
     /// q's `compressedLength`: blocks, magic and the plain footer.
@@ -559,6 +594,46 @@ pub fn map(fs: &mut dyn FileSystem, path: &Path, master: Option<&Key>) -> io::Re
     map_selected(fs, path, master, None)
 }
 
+/// Decode an ordinary byte column into worker-owned space. A caller
+/// must supply its expected byte count independently of the compressed
+/// directory. Noncanonical columns go through the regular object reader.
+#[cfg(feature = "sql")]
+pub(crate) fn byte_buffer(
+    fs: &mut dyn FileSystem, path: &Path, len: usize, buffer: &mut Arc<Vec<u8>>,
+) -> io::Result<Option<crate::Items<u8>>> {
+    vector_buffer(fs, path, len, 4, buffer)
+}
+
+#[cfg(feature = "sql")]
+pub(crate) fn long_buffer(
+    fs: &mut dyn FileSystem, path: &Path, len: usize, buffer: &mut Arc<Vec<u8>>,
+) -> io::Result<Option<crate::Items<i64>>> {
+    if cfg!(target_endian = "big") { return Ok(None); }
+    vector_buffer(fs, path, len, 7, buffer)
+}
+
+#[cfg(feature = "sql")]
+fn vector_buffer<T: crate::items::Plain>(
+    fs: &mut dyn FileSystem, path: &Path, items: usize, tag: u8, buffer: &mut Arc<Vec<u8>>,
+) -> io::Result<Option<crate::Items<T>>> {
+    const LIMIT: u64 = 256 << 20;
+    let Some(len) = items.checked_mul(size_of::<T>()) else { return Ok(None); };
+    if !(512 * 1024..=LIMIT as usize - 16).contains(&len) { return Ok(None); }
+    let mapped = fs.map(path)?;
+    let bytes = mapped.bytes();
+    if !is_encoded(bytes) { return Ok(None); }
+    let directory = Directory::read(bytes.len() as u64, &mut |at, n| slice(bytes, at, n), None)?;
+    if directory.logical != len as u64 + 16 { return Ok(None); }
+    // A retained view must remain immutable. Only recycle the previous
+    // allocation when this worker owns its last reference.
+    if Arc::get_mut(buffer).is_none() { *buffer = Arc::default(); }
+    let data = Arc::get_mut(buffer).unwrap();
+    if !directory.column_image(bytes, data, LIMIT)? || data[..4] != [0xfe, 0x20, tag, 0] || data[4..16] != [0; 12] {
+        return Ok(None);
+    }
+    Ok(Some(crate::Items::mapped(buffer.clone(), 16, items)))
+}
+
 /// When probing a canonical fixed column, retain just the header and the
 /// requested item. Validate every block in order even for a missing row.
 /// The caller uses the returned row index against this projected column.
@@ -569,7 +644,8 @@ pub(crate) fn map_selected(fs: &mut dyn FileSystem, path: &Path, master: Option<
         return Ok(region);
     }
     let directory = Directory::read(bytes.len() as u64, &mut |offset, n| slice(bytes, offset, n), master)?;
-    if row.is_none() && let Some(image) = directory.zstd_image(bytes)? {
+    let mut image = Vec::new();
+    if row.is_none() && directory.column_image(bytes, &mut image, 64 << 20)? {
         return Ok(Arc::new(image));
     }
     let mut logical = Vec::new();
@@ -626,6 +702,71 @@ pub(crate) fn header(fs: &mut dyn FileSystem, path: &Path, master: Option<&Key>)
     let value = result?;
     closed?;
     Ok(value)
+}
+
+#[cfg(all(test, feature = "sql"))]
+#[test]
+fn dictionary_scratch_recycles_only_unshared_validated_buffers() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("payload");
+    let n = 610_013;
+    let mut scratch = Arc::default();
+    let mut fs = fs::RealFs::new();
+    for algorithm in [4, 5] {
+        let options = Options::from_q(16, algorithm, 1).unwrap().unwrap();
+        let save = |tag, byte| {
+            let mut payload = vec![0xfe, 0x20, tag, 0];
+            payload.resize(16, 0);
+            payload.resize(n + 16, byte);
+            std::fs::write(&path, encode(&payload, &options, None).unwrap()).unwrap();
+        };
+        save(4, 71);
+        let first = byte_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+        assert!(first.iter().all(|&b| b == 71));
+        save(4, 12);
+        let second = byte_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+        assert!(first.iter().all(|&b| b == 71));
+        assert!(second.iter().all(|&b| b == 12));
+        let ptr = scratch.as_ptr();
+        drop(second);
+        save(4, 98);
+        let third = byte_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+        assert_eq!(ptr, scratch.as_ptr());
+        assert!(third.iter().all(|&b| b == 98));
+        assert!(byte_buffer(&mut fs, &path, n - 1, &mut scratch).unwrap().is_none());
+        save(10, 65);
+        assert!(byte_buffer(&mut fs, &path, n, &mut scratch).unwrap().is_none());
+        assert!(third.iter().all(|&b| b == 98));
+    }
+}
+
+#[test]
+#[cfg(all(feature = "sql", target_endian = "little"))]
+fn long_scratch_checks_header_count_and_shared_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ids");
+    let mut fs = fs::RealFs::new();
+    let mut scratch = Arc::default();
+    let n = 65_539;
+    let mut bytes = vec![0xfe, 0x20, 7, 0];
+    bytes.resize(16, 0);
+    for i in 0..n { bytes.extend((i64::MIN + i as i64).to_le_bytes()); }
+    let options = Options::from_q(16, 5, 1).unwrap().unwrap();
+    let save = |data: &[u8]| std::fs::write(&path, encode(data, &options, None).unwrap()).unwrap();
+    save(&bytes);
+    let first = long_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+    assert_eq!(first[0], i64::MIN);
+    assert_eq!(first[n - 1], i64::MIN + n as i64 - 1);
+    bytes[16..24].copy_from_slice(&i64::MAX.to_le_bytes());
+    save(&bytes);
+    let second = long_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+    assert_eq!(first[0], i64::MIN);
+    assert_eq!(second[0], i64::MAX);
+    assert!(long_buffer(&mut fs, &path, n - 1, &mut scratch).unwrap().is_none());
+    assert!(long_buffer(&mut fs, &path, usize::MAX, &mut scratch).unwrap().is_none());
+    bytes[2] = 4;
+    save(&bytes);
+    assert!(long_buffer(&mut fs, &path, n, &mut scratch).unwrap().is_none());
 }
 
 #[test]
@@ -727,18 +868,107 @@ fn visit_open(
     Ok(stats)
 }
 
-pub(crate) struct LogicalContents { pub len:u64, directory:Option<Directory> }
+pub(crate) struct LogicalContents {
+    pub len: u64,
+    directory: Option<Directory>,
+    archive_version: Option<u64>,
+}
 impl LogicalContents {
+    /// A single read-only archive probe visits many disjoint spans of
+    /// one immutable file. Stat that handle once for the whole probe.
+    /// Ordinary file visits continue to check the version every time.
+    #[cfg(feature = "sql")]
+    pub(crate) fn open_archive(fs: &mut dyn FileSystem, fd: Fd, len: u64, stats: &mut ReadStats) -> io::Result<Self> {
+        let mut view = Self::open(fs, fd, len, None, stats)?;
+        if view.directory.is_some() { view.archive_version = Some(fs.version(fd)?); }
+        Ok(view)
+    }
+
+    fn version(&self, fs: &mut dyn FileSystem, fd: Fd) -> io::Result<u64> {
+        self.archive_version.map_or_else(|| fs.version(fd), Ok)
+    }
+
+    /// Read a contiguous numeric window with one physical request. Callers
+    /// restrict access to the requested rows and charge the full allocation.
+    #[cfg(feature = "sql")]
+    pub(crate) fn read_window(
+        &self, fs: &mut dyn FileSystem, fd: Fd, span: std::ops::Range<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some(dir) = &self.directory else { return Ok(None); };
+        if span.is_empty() || span.end as u64 > self.len { return Err(defect(Defect::Truncated)); }
+        if dir.options.encrypt || !matches!(dir.options.codec, Codec::Zstd | Codec::Lz4)
+            || self.len > 16 << 20
+        {
+            return Ok(None);
+        }
+        let size = dir.options.block_size();
+        let first = span.start / size;
+        let end = span.end.div_ceil(size);
+        let chosen = &dir.blocks[first..end];
+        if chosen.len() < 2 || chosen.iter().any(|b| b.encrypted || (b.codec != Codec::Raw && b.codec != dir.options.codec)) {
+            return Ok(None);
+        }
+        let origin = chosen[0].offset;
+        let last = chosen.last().unwrap();
+        let length = last.offset + u64::from(last.len) - origin;
+        if length > 16 << 20 || !crate::memory::fits_scratch((self.len + length) as usize) {
+            return Ok(None);
+        }
+        let raw = read_exact_at(fs, fd, origin, length as usize)?;
+        let mut image = vec![0; self.len as usize];
+        let stop = (end * size).min(image.len());
+        dir.column_blocks(first, origin, &raw, &mut image[first * size..stop])?;
+        Ok(Some(image))
+    }
+
+    /// Read one immutable archive cache unit. When the physical and
+    /// logical blocks coincide, decode directly into the cache payload.
+    /// Other block sizes use the normal range visitor.
+    #[cfg(feature = "sql")]
+    pub(crate) fn read_unit(
+        &self, fs: &mut dyn FileSystem, fd: Fd, path: &Path, index: usize, unit: usize,
+        recent: &mut Option<(usize, Vec<u8>)>,
+    ) -> io::Result<Vec<u8>> {
+        let at = index.checked_mul(unit).ok_or_else(|| defect(Defect::Truncated))? as u64;
+        if at >= self.len { return Ok(Vec::new()); }
+        let len = (self.len - at).min(unit as u64) as usize;
+        let Some(dir) = &self.directory else { return read_exact_at(fs, fd, at, len); };
+        let size = dir.options.block_size();
+        if size.is_multiple_of(unit) {
+            let i = at as usize / size;
+            if size == unit || recent.as_ref().is_none_or(|(previous, _)| *previous != i) {
+                let block = dir.blocks[i];
+                let bytes = read_exact_at(fs, fd, block.offset, block.len as usize)?;
+                let plain = if block.codec == Codec::Raw && !block.encrypted && bytes.len() == dir.expected(i) {
+                    bytes
+                } else {
+                    dir.decode(i, &bytes)?
+                };
+                if size == unit { return Ok(plain); }
+                // A larger physical frame may cover both the header and
+                // several points. Hold just the last frame for this reader.
+                *recent = Some((i, plain));
+            }
+            let offset = at as usize % size;
+            return Ok(recent.as_ref().unwrap().1[offset..offset + len].to_vec());
+        }
+        let mut bytes = Vec::with_capacity(len);
+        self.visit(&BlockCache::new(0), fs, fd, path, at, Some(len as u64),
+            &mut |chunk| { bytes.extend_from_slice(chunk); Ok(()) }, &mut ReadStats::default())?;
+        Ok(bytes)
+    }
+
     /// Queue the physical input for a sparse, ordered set of logical ranges.
     /// The regular read path still checks and decodes every requested block.
-    #[cfg(all(feature = "sql", target_os = "linux"))]
+    #[cfg(all(feature = "sql", any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn prefetch(&self, cache: &BlockCache, fs: &mut crate::fs::RealFs, fd: Fd,
         path: &Path, spans: impl Iterator<Item = std::ops::Range<usize>>) -> io::Result<()> {
         let Some(dir) = &self.directory else { return Ok(()); };
         let size = dir.options.block_size();
-        let version = fs.version(fd)?;
+        let version = self.version(fs, fd)?;
         let mut key = BlockKey { path: path.to_owned(), version, block: 0 };
         let mut next = 0;
+        let mut consecutive_hits = 0;
         for span in spans {
             if span.is_empty() { continue; }
             let start = (span.start / size).max(next);
@@ -746,7 +976,14 @@ impl LogicalContents {
             if start >= end { continue; }
             for (offset, block) in dir.blocks[start..end].iter().enumerate() {
                 key.block = start + offset;
-                if lock(cache.shard(&key)).ready.contains_key(&key) { continue; }
+                if lock(cache.shard(&key)).ready.contains_key(&key) {
+                    // Avoid a second walk over a hot working set. Skipping
+                    // an advisory read never skips the real read below.
+                    consecutive_hits += 1;
+                    if consecutive_hits == 4 { return Ok(()); }
+                    continue;
+                }
+                consecutive_hits = 0;
                 fs.advise_read(fd, block.offset, block.len as usize);
             }
             next = end;
@@ -756,13 +993,15 @@ impl LogicalContents {
 
     pub(crate) fn open(fs:&mut dyn FileSystem,fd:Fd,len:u64,master:Option<&Key>,stats:&mut ReadStats)->io::Result<Self> {
         let magic=read_exact_at(fs,fd,0,len.min(8) as usize)?;
-        if !is_encoded(&magic) {return Ok(Self{len,directory:None});}
+        if !is_encoded(&magic) {
+            return Ok(Self { len, directory: None, archive_version: None });
+        }
         stats.physical+=magic.len() as u64;
         let directory=Directory::read(len,&mut |at,n|{
             stats.physical+=n as u64;
             read_exact_at(fs,fd,at,n)
         },master)?;
-        Ok(Self{len:directory.logical,directory:Some(directory)})
+        Ok(Self { len: directory.logical, directory: Some(directory), archive_version: None })
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn visit(&self,cache:&BlockCache,fs:&mut dyn FileSystem,fd:Fd,path:&Path,offset:u64,length:Option<u64>,emit:&mut impl FnMut(&[u8])->io::Result<()>,stats:&mut ReadStats)->io::Result<()> {
@@ -787,7 +1026,7 @@ impl LogicalContents {
     if start == end {
         return Ok(());
     }
-    let version = fs.version(fd)?;
+    let version = self.version(fs, fd)?;
     let size = directory.options.block_size() as u64;
     for index in (start / size) as usize..=((end - 1) / size) as usize {
         stats.blocks += 1;
@@ -1014,6 +1253,68 @@ pub fn gunzip(data: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(data).read_to_end(&mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod column_images {
+    use super::*;
+
+    #[cfg(feature = "sql")]
+    #[test]
+    fn consecutive_reads_cover_only_intersecting_frames_and_validate_tails() {
+        use crate::fs::{OpenMode, RealFs};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vectors");
+        let unit = 1 << 16;
+        let mut plain = vec![19; 7 * unit + 17];
+        let mut rng = fastrand::Rng::with_seed(158);
+        rng.fill(&mut plain[unit..2 * unit]);
+        rng.fill(&mut plain[4 * unit..5 * unit]);
+        for codec in [Codec::Zstd, Codec::Lz4] {
+            let options = Options { block_log: 16, codec, level: 1, encrypt: false };
+            let bytes = encode(&plain, &options, None).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let mut fs = RealFs::new();
+            let fd = fs.open(&path, OpenMode::Read).unwrap();
+            let view = LogicalContents::open(&mut fs, fd, bytes.len() as u64, None, &mut ReadStats::default()).unwrap();
+            for span in [0..unit + 1, unit + 15..3 * unit, 4 * unit..plain.len(), 0..plain.len()] {
+                let start = span.start / unit * unit;
+                let end = (span.end.div_ceil(unit) * unit).min(plain.len());
+                let window = view.read_window(&mut fs, fd, span).unwrap().unwrap();
+                assert_eq!(&window[start..end], &plain[start..end]);
+                assert!(window[..start].iter().chain(&window[end..]).all(|&b| b == 0));
+            }
+            assert!(view.read_window(&mut fs, fd, unit..unit + 8).unwrap().is_none());
+            assert!(view.read_window(&mut fs, fd, 0..plain.len() + 1).is_err());
+            assert!(view.read_window(&mut fs, fd, 0..0).is_err());
+            fs.close(fd).unwrap();
+        }
+    }
+
+    #[test]
+    fn serial_zstd_checks_lengths_and_reuses_only_initialized_output() {
+        let mut output = vec![0x55; 1 << 20];
+        for (block_log, len) in [(16, 512 * 1024), (20, 512 * 1024 + 37)] {
+            let mut plain = vec![11u8; len];
+            let mut rng = fastrand::Rng::with_seed(89);
+            rng.fill(&mut plain[1 << 16..2 << 16]);
+            let options = Options { block_log, codec: Codec::Zstd, level: 1, encrypt: false };
+            let bytes = encode(&plain, &options, None).unwrap();
+            let mut dir = Directory::read(bytes.len() as u64, &mut |at, n| slice(&bytes, at, n), None).unwrap();
+            if block_log == 16 {
+                assert!(dir.blocks.iter().any(|b| b.codec == Codec::Raw));
+                assert!(dir.blocks.iter().any(|b| b.codec == Codec::Zstd));
+            }
+            assert!(dir.column_image(&bytes, &mut output, 1 << 20).unwrap());
+            assert_eq!(output, plain);
+            if block_log == 20 {
+                // Spare capacity must not let an overlong frame pass.
+                dir.logical -= 1;
+                let err = dir.column_image(&bytes, &mut output, 1 << 20).unwrap_err();
+                assert_eq!(defect_of(&err), Some(Defect::Block));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

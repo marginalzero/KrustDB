@@ -11,7 +11,7 @@ path = "src/bin/krustdb.rs"
 
 [features]
 default = []
-sql = []
+sql = ["dep:simdutf8"]
 
 [dependencies]
 # Block codecs of q's compressed files: zlib through the C library, so its
@@ -40,6 +40,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls-pemfile = "2"
 httparse = "1"
 memchr = "2.8"
+simdutf8 = { version = "0.1.5", optional = true }
 tungstenite = "0.28"
 base64 = "0.22"
 libloading = "0.8"

@@ -25,7 +25,7 @@ enum Scan {
     Symbols(Packed<crate::Sym>),
     Bytes(Packed<u8>),
     Biased(Packed<u8>),
-    Wider(OnceLock<Option<Box<Packed<u16>>>>),
+    Wider(OnceLock<Option<Box<Packed<u16>>>>, AtomicUsize),
 }
 
 struct Packed<T> {
@@ -227,13 +227,13 @@ impl Items<i64> {
             Some(bytes) => Scan::Bytes(bytes),
             None => match Packed::encode_as::<true>(self, threads) {
                 Some(bytes) => Scan::Biased(bytes),
-                None => Scan::Wider(OnceLock::new()),
+                None => Scan::Wider(OnceLock::new(), AtomicUsize::new(0)),
             },
         });
         match scan {
             Scan::Bytes(bytes) => Some(ByteScan { data: &bytes.data, biased: false }),
             Scan::Biased(bytes) => Some(ByteScan { data: &bytes.data, biased: true }),
-            Scan::Wider(_) | Scan::Symbols(_) => None,
+            Scan::Wider(..) | Scan::Symbols(_) => None,
         }
     }
 
@@ -243,11 +243,25 @@ impl Items<i64> {
         if self.len() > budget() / 2 || self.is_mapped() || crate::memory::index_budget() != 0 {
             return None;
         }
-        let Scan::Wider(words) = self.index.get()?.narrow.scan.get()? else {
+        let Scan::Wider(words, _) = self.index.get()?.narrow.scan.get()? else {
             return None;
         };
         words.get_or_init(|| Packed::encode(self, threads).map(Box::new))
             .as_ref().map(|packed| packed.data.as_slice())
+    }
+
+    /// A plain sum can read the wide column cheaply. Defer the extra
+    /// packing pass on short-lived snapshots, while reusing a word
+    /// representation immediately if a different operation built one.
+    pub(crate) fn sum_words(&self, threads: usize) -> Option<&[u16]> {
+        let Scan::Wider(words, sums) = self.index.get()?.narrow.scan.get()? else { return None; };
+        // The first byte probe does not create a scan. Three more
+        // uncompressed sums allow a read-heavy column to distinguish
+        // itself from a feed that changes between a few readers.
+        if words.get().is_none() && sums.fetch_add(1, Relaxed) < 3 {
+            return None;
+        }
+        self.narrow_words(threads)
     }
 }
 
@@ -325,6 +339,18 @@ mod tests {
             assert_eq!(LIVE.load(Relaxed), 0);
         }
 
+        let mut changing: Items<i64> = vec![10_000; n].into();
+        for _ in 0..4 {
+            assert!(changing.byte_scan(4).is_none());
+            assert!(changing.sum_words(4).is_none());
+            assert_eq!(LIVE.load(Relaxed), 0);
+        }
+        assert_eq!(changing.sum_words(4).unwrap()[0], 10_000);
+        assert_eq!(LIVE.load(Relaxed), 2 * n);
+        changing.make_mut()[0] = -1;
+        assert_eq!(LIVE.load(Relaxed), 0);
+        assert!(changing.sum_words(4).is_none());
+
         let mut prices: Items<i64> = vec![65_535; n].into();
         assert!(prices.narrow_scan(4).is_none());
         assert!(prices.narrow_words(4).is_none());
@@ -340,6 +366,7 @@ mod tests {
             }
         });
         assert_eq!(LIVE.load(Relaxed), 2 * n);
+        assert_eq!(prices.sum_words(4).unwrap().as_ptr(), alias.narrow_words(4).unwrap().as_ptr());
         assert!(Packed::<u8>::encode(&vec![1; n], 1).is_none());
         let sym = crate::Sym::new("alpha");
         let mut keys: Items<crate::Sym> = vec![sym; n].into();
