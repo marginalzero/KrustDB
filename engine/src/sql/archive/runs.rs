@@ -292,7 +292,9 @@ impl Archive {
         &self, col: usize, parts: &[usize], reduce: impl Fn(usize, u8, &[u8], usize) -> T + Sync,
     ) -> Result<Vec<T>> {
         let path = self.root.join("scan").join(format!("{col}.runs"));
-        let mut fs = RealFs::scan();
+        // Only the initial value frames are needed. Eager read-ahead
+        // for the whole file would also fetch every position frame.
+        let mut fs = RealFs::new();
         let file = fs.map(&path).map_err(|e| e.to_string())?;
         let (total, runs, data) = frames(file.bytes(), b"RUN3", col, self.rows.len() * 2).map_err(|e| e.to_string())?;
         if total as usize != self.rows.iter().sum::<usize>() || (runs as usize) < self.rows.len() || runs > total / 32 {
