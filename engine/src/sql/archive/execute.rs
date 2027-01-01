@@ -411,7 +411,7 @@ struct Prepared {
 /// component guarantee at least k distinct tuples. All rows of each
 /// winning tuple therefore have one of those component IDs. This can
 /// exclude entire frames of the remaining keys before we decode them.
-pub(super) fn prefix_matches(ids: &Codes, cap: usize) -> Option<Vec<Vec<u32>>> {
+pub(super) fn prefix_matches(ids: &Codes, cap: usize, needed: &[bool]) -> Option<Vec<Vec<u32>>> {
     if ids.len < 65_536 { return None; }
     const WIDTH: usize = 8192;
     let slot = |code: u32| code as usize & (WIDTH - 1);
@@ -428,6 +428,7 @@ pub(super) fn prefix_matches(ids: &Codes, cap: usize) -> Option<Vec<Vec<u32>>> {
     if seen < cap { return None; }
     let keep = |code| keys[slot(code)] == code;
     pool::collect_parallel(ids.ids.len(), |part| {
+        if !needed[part] { return Some(Vec::new()); }
         let page = &ids.ids[part];
         let job = Work { part, rows: None, range: 0..page.len() };
         let limit = page.len().div_ceil(128).max(cap);
@@ -445,6 +446,37 @@ fn can_defer_measures(plan: &Plan) -> bool {
         && matches!(plan.order.as_slice(), &[(idx, _)] if plan.fields[idx] == Field::Count)
         && (1..=16_384).contains(&cap)
         && !plan.fields.iter().all(|f| matches!(f, Field::Count | Field::Key(_)))
+}
+
+// A short prefix of integer values bounds the possible winning tuples.
+// On an ordinary archive, recheck the raw integers on just the surviving
+// pages before opening any of the remaining grouping inputs.
+fn raw_prefix(
+    store: &mut Archive, plan: &Plan, batches: &mut [Batch], selected: &mut [Option<Vec<u32>>],
+) -> Result<bool> {
+    let Some(Scalar::Number(col, _)) = plan.prefix_key() else { return Ok(false); };
+    let cap = plan.skip + plan.take;
+    if cap > 32 || !store.has_filter(*col) { return Ok(false); }
+    let Some(keys) = store.leading_values(*col, cap)? else { return Ok(false); };
+    let Some(mask) = store.possible_parts(*col, &keys)? else { return Ok(false); };
+    let parts: Vec<_> = (0..mask.len()).filter(|&p| mask[p]).collect();
+    if !mask[0] || parts.len() * 2 > mask.len() { return Ok(false); }
+    store.fetch(batches, &[*col], &parts)?;
+    let hits = pool::collect_parallel(parts.len(), |i| {
+        let b = &batches[parts[i]];
+        let mut rows = Vec::new();
+        for &v in &keys {
+            let found = select(b.page(*col), b.len, None, &Test::Compare(BinaryOp::Eq, v));
+            if rows.len() + found.len() > (b.len / 128).max(cap) { return None; }
+            rows.extend(found);
+        }
+        rows.sort_unstable();
+        Some(rows)
+    });
+    if hits.iter().any(Option::is_none) { return Ok(false); }
+    for slot in &mut *selected { *slot = Some(Vec::new()); }
+    for (p, rows) in parts.into_iter().zip(hits) { selected[p] = rows; }
+    Ok(true)
 }
 
 fn prepare(
@@ -533,6 +565,16 @@ fn prepare(
             continue;
         }
         let mut scan = Vec::new();
+        if live.len() >= 2 && (store.index.is_some() || plan.filters.len() == 1) {
+            let keys: &[i64] = match test {
+                Test::Compare(BinaryOp::Eq, v) => std::slice::from_ref(v),
+                Test::In(values, false) => values,
+                _ => &[],
+            };
+            if !keys.is_empty() && let Some(mask) = store.possible_parts(col, keys)? {
+                live.retain(|&p| mask[p]);
+            }
+        }
         if !store.columns[col].1 && let Some(bounds) = store.column_ranges(col) {
             live.retain(|&p| match range_test(bounds[p], test) {
                 Some(keep) => keep,
@@ -1516,6 +1558,9 @@ fn count_only(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
     // its manifest length or zero. Only ambiguous ranges need a scan.
     let mut scan: Vec<_> = (0..batches.len()).collect();
     let mut known = 0;
+    if *op == BinaryOp::Eq && let Some(mask) = store.possible_parts(*c, std::slice::from_ref(v))? {
+        scan.retain(|&p| mask[p]);
+    }
     if let Some(bounds) = store.column_ranges(*c) {
         scan.retain(|&p| match range_test(bounds[p], test) {
             Some(true) => { known += batches[p].len; false }
@@ -1625,7 +1670,9 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
         }
     }
     let mut selected = vec![None; batches.len()];
-    store.indexed_keys(plan, &mut batches, &mut selected)?;
+    if store.index.is_some() || !raw_prefix(store, plan, &mut batches, &mut selected)? {
+        store.indexed_keys(plan, &mut batches, &mut selected)?;
+    }
     let prep = prepare(store, plan, &mut batches, (0..store.rows.len()).collect(), selected)?;
     let rows = if !plan.aggregate {
         let best = best_rows(plan, &batches, &prep.jobs);

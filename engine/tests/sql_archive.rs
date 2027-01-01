@@ -1740,6 +1740,72 @@ fn column_statistics_check_layout_checksum_bounds_and_total() {
 }
 
 #[test]
+fn partition_filters_recheck_wide_keys_and_preserve_later_prefix_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), format!("KrustColumns1 sales\n{}\nid long\nlabel text\n", ["32768"; 8].join(" "))).unwrap();
+    let mut stats = Vec::new();
+    let key = |code: usize| (code as i64 - 5000) * 10_000_000_019;
+    for p in 0..8 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let mut xs: Vec<i64> = (0..32_768).map(|row| key(p * 2048 + row / 16)).collect();
+        // Every partition's range covers every lookup. The first
+        // groups also have members in a non-adjacent partition.
+        if p == 5 { xs[5..21].fill(key(1)); }
+        xs[32_766] = i64::MIN;
+        xs[32_767] = i64::MAX;
+        stats.push((i64::MIN, i64::MAX, xs.iter().copied().map(i128::from).sum()));
+        vector(&path, "0", Column::Longs(xs.into()));
+        vector(&path, "1", Column::Bytes((0..32_768).map(|i| (i % 3) as u8).collect()));
+        vector(&path, "1.off", Column::Ints(vec![0, 1, 2, 4].into()));
+        vector(&path, "1.str", Column::Bytes("abé".as_bytes().to_vec().into()));
+    }
+    let queries = [
+        format!("SELECT COUNT(*) FROM sales WHERE id = {}", key(1)),
+        format!("SELECT id, label FROM sales WHERE id IN ({}, {}, {})", key(1), key(12000), key(1)),
+        format!("SELECT COUNT(*) FROM sales WHERE id <> {}", key(2)),
+        format!("SELECT id FROM sales WHERE id = {}", key(5) + 1),
+        "SELECT id, label, COUNT(*) FROM sales GROUP BY id, label LIMIT 10".into(),
+        "SELECT id + 1, label, COUNT(*) FROM sales GROUP BY id + 1, label LIMIT 4 OFFSET 2".into(),
+        "SELECT COUNT(DISTINCT id) FROM sales".into(),
+        "SELECT id, label, COUNT(*) FROM sales GROUP BY id, label ORDER BY COUNT(*) DESC LIMIT 6".into(),
+        "SELECT id, COUNT(*) FROM sales WHERE id = 9223372036854775807 GROUP BY id".into(),
+    ];
+    let mut plain = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| plain.query(q).unwrap()).collect();
+    assert_eq!(expected[0].rows, vec![vec![N(32)]]);
+    write_stats(root, &stats);
+    for budget in [0, 1, 2 << 20, 16 << 20] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for i in [4, 0, 1, 3, 4, 5, 2, 6, 4, 7, 8] {
+            assert_eq!(db.query(&queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(db.cached_bytes() <= budget);
+        }
+        db.clear();
+        assert_eq!(db.cached_bytes(), 0);
+    }
+    Archive::build_index(root).unwrap();
+    let filter = root.join("scan/0.bloom");
+    assert!(filter.is_file());
+    assert!(!root.join("scan/1.bloom").exists());
+    for budget in [0, 512, 16 << 20] {
+        let mut reader = Archive::open(root, budget).unwrap();
+        for i in [4, 6, 4, 5, 0, 1, 2, 3, 7, 8, 4] {
+            assert_eq!(reader.query(&queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(reader.cached_bytes() <= budget);
+        }
+    }
+    let mut bytes = fs::read(&filter).unwrap();
+    bytes[8] ^= 1;
+    fs::write(&filter, bytes).unwrap();
+    let mut bad = Archive::open(root, 0).unwrap();
+    assert!(bad.query(&queries[0]).is_err());
+    assert!(bad.query(&queries[4]).is_err());
+    assert_eq!(bad.query(&queries[2]).unwrap(), expected[2]);
+}
+
+#[test]
 fn sparse_integer_runs_preserve_row_order_ranges_and_filter_intersections() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

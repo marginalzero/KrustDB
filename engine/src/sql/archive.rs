@@ -6,6 +6,7 @@ mod grams;
 mod index;
 mod occupancy;
 mod plan;
+mod probe;
 mod runs;
 mod simd;
 mod stats;
@@ -31,6 +32,7 @@ pub struct Archive {
     pages: HashMap<(usize, usize), (Arc<Page>, u64)>,
     codes: HashMap<usize, (Arc<codes::Codes>, u64)>,
     runs: HashMap<usize, (Arc<runs::Runs>, u64)>,
+    probe: Option<probe::Cached>,
     ranges: HashMap<usize, CachedRanges>,
     tick: u64,
     capacity: usize,
@@ -297,7 +299,7 @@ impl Archive {
         Ok(Self {
             validated_text: vec![false; columns.len()],
             root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
-            ranges: HashMap::new(), runs: HashMap::new(), statistics,
+            ranges: HashMap::new(), runs: HashMap::new(), probe: None, statistics,
             blocks: BlockCache::new(block_budget), block_budget,
             capacity: cache_bytes - block_budget, cache_limit: cache_bytes, constrained, memory_target, used: 0, tick: 0,
         })
@@ -381,6 +383,7 @@ impl Archive {
         self.pages.clear();
         self.codes.clear();
         self.runs.clear();
+        self.probe = None;
         self.ranges.clear();
         self.validated_text.fill(false);
         self.blocks = BlockCache::new(self.block_budget);
@@ -399,6 +402,9 @@ impl Archive {
 
     fn reserve(&mut self, bytes: usize) -> bool {
         if bytes > self.capacity { return false; }
+        if self.used > self.capacity - bytes && let Some(old) = self.probe.take() {
+            self.used -= old.size();
+        }
         while self.used > self.capacity - bytes {
             let page = self.pages.iter().map(|(&k, (_, t))| (*t, k)).min();
             let codes = self.codes.iter().map(|(&k, (_, t))| (*t, k)).min();

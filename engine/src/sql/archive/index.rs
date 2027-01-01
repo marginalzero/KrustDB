@@ -17,6 +17,8 @@ pub(super) const RUNS: u8 = 16;
 pub(super) const OCCUPANCY: u8 = RUNS;
 pub(super) const CLUSTERED: u8 = 32;
 pub(super) const GRAM_ENDS: u8 = 64;
+// The column type disambiguates this bit. Only text has gram endpoints.
+pub(super) const BLOOM: u8 = GRAM_ENDS;
 const DENSE_IDS: u8 = 128;
 
 pub(super) struct Index {
@@ -154,6 +156,11 @@ impl Archive {
                 let Some(codes) = Codes::integers(&batches, c) else { continue; };
                 codes
             };
+            if !text && codes.len >= 1024
+                && super::probe::build(stage, c, &self.rows, &batches).map_err(|e| e.to_string())?
+            {
+                *entry |= BLOOM;
+            }
             drop(batches);
             if text && super::occupancy::build(stage, c, &codes).map_err(|e| e.to_string())? {
                 *entry |= OCCUPANCY;
@@ -266,6 +273,22 @@ impl Archive {
             Some(Scalar::Number(c, _) | Scalar::Text(c)) if use_ids[*c] => Some(*c),
             _ => None,
         };
+        // The first k distinct leading values guarantee at least k
+        // tuples. Later rows outside those values cannot change their
+        // weights. Never apply this argument to an ordered or filtered
+        // result, where the first k groups need not be the winners.
+        if let Some(c) = leading && cap <= 32 && self.has_filter(c)
+            && let Some(values) = self.leading_values(c, cap)?
+            && let Some(mask) = self.possible_parts(c, &values)?
+        {
+            if !mask[0] { return Err("inconsistent integer partition filter".into()); }
+            for (p, keep) in mask.into_iter().enumerate() {
+                if !keep {
+                    selected[p] = Some(Vec::new());
+                    needed[p] = false;
+                }
+            }
+        }
         let others = (0..use_ids.len()).filter(|&c| use_ids[c] && Some(c) != leading);
         for c in leading.into_iter().chain(others) {
             self.tick = self.tick.wrapping_add(1);
@@ -285,7 +308,7 @@ impl Archive {
                 self.cache_codes(c, &codes);
                 codes
             };
-            if leading == Some(c) && let Some(rows) = super::execute::prefix_matches(&codes, cap) {
+            if leading == Some(c) && let Some(rows) = super::execute::prefix_matches(&codes, cap, &needed) {
                 for (i, offsets) in rows.into_iter().enumerate() {
                     needed[i] = !offsets.is_empty();
                     selected[i] = Some(offsets);

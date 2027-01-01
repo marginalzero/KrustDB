@@ -142,6 +142,20 @@ impl Archive {
         Ok(Some(span[..4] == span[4..]))
     }
 
+    pub(in crate::sql::archive) fn leading_values(&self, col: usize, cap: usize) -> Result<Option<Vec<i64>>> {
+        let mut keys = Vec::with_capacity(cap);
+        for start in (0..self.rows[0].min(4096)).step_by(super::BLOCK_ROWS) {
+            let Some(values) = self.leading_block(Row::new(0, start as u32), col)? else { return Ok(None); };
+            for value in values {
+                if !keys.contains(&value) {
+                    keys.push(value);
+                    if keys.len() == cap { return Ok(Some(keys)); }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn leading_block(&self, row: Row, col: usize) -> Result<Option<Vec<i64>>> {
         let cache = &self.blocks;
         let path = self.root.join(row.part().to_string()).join(col.to_string());

@@ -595,7 +595,23 @@ pub fn map(fs: &mut dyn FileSystem, path: &Path, master: Option<&Key>) -> io::Re
 pub(crate) fn byte_buffer(
     fs: &mut dyn FileSystem, path: &Path, len: usize, buffer: &mut Arc<Vec<u8>>,
 ) -> io::Result<Option<crate::Items<u8>>> {
+    vector_buffer(fs, path, len, 4, buffer)
+}
+
+#[cfg(feature = "sql")]
+pub(crate) fn long_buffer(
+    fs: &mut dyn FileSystem, path: &Path, len: usize, buffer: &mut Arc<Vec<u8>>,
+) -> io::Result<Option<crate::Items<i64>>> {
+    if cfg!(target_endian = "big") { return Ok(None); }
+    vector_buffer(fs, path, len, 7, buffer)
+}
+
+#[cfg(feature = "sql")]
+fn vector_buffer<T: crate::items::Plain>(
+    fs: &mut dyn FileSystem, path: &Path, items: usize, tag: u8, buffer: &mut Arc<Vec<u8>>,
+) -> io::Result<Option<crate::Items<T>>> {
     const LIMIT: u64 = 256 << 20;
+    let Some(len) = items.checked_mul(size_of::<T>()) else { return Ok(None); };
     if !(512 * 1024..=LIMIT as usize - 16).contains(&len) { return Ok(None); }
     let mapped = fs.map(path)?;
     let bytes = mapped.bytes();
@@ -606,10 +622,10 @@ pub(crate) fn byte_buffer(
     // allocation when this worker owns its last reference.
     if Arc::get_mut(buffer).is_none() { *buffer = Arc::default(); }
     let data = Arc::get_mut(buffer).unwrap();
-    if !directory.column_image(bytes, data, LIMIT)? || data[..4] != [0xfe, 0x20, 4, 0] {
+    if !directory.column_image(bytes, data, LIMIT)? || data[..4] != [0xfe, 0x20, tag, 0] || data[4..16] != [0; 12] {
         return Ok(None);
     }
-    Ok(Some(crate::Items::mapped(buffer.clone(), 16, len)))
+    Ok(Some(crate::Items::mapped(buffer.clone(), 16, items)))
 }
 
 /// When probing a canonical fixed column, retain just the header and the
@@ -716,6 +732,35 @@ fn dictionary_scratch_recycles_only_unshared_validated_buffers() {
         assert!(byte_buffer(&mut fs, &path, n, &mut scratch).unwrap().is_none());
         assert!(third.iter().all(|&b| b == 98));
     }
+}
+
+#[test]
+#[cfg(all(feature = "sql", target_endian = "little"))]
+fn long_scratch_checks_header_count_and_shared_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ids");
+    let mut fs = fs::RealFs::new();
+    let mut scratch = Arc::default();
+    let n = 65_539;
+    let mut bytes = vec![0xfe, 0x20, 7, 0];
+    bytes.resize(16, 0);
+    for i in 0..n { bytes.extend((i64::MIN + i as i64).to_le_bytes()); }
+    let options = Options::from_q(16, 5, 1).unwrap().unwrap();
+    let save = |data: &[u8]| std::fs::write(&path, encode(data, &options, None).unwrap()).unwrap();
+    save(&bytes);
+    let first = long_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+    assert_eq!(first[0], i64::MIN);
+    assert_eq!(first[n - 1], i64::MIN + n as i64 - 1);
+    bytes[16..24].copy_from_slice(&i64::MAX.to_le_bytes());
+    save(&bytes);
+    let second = long_buffer(&mut fs, &path, n, &mut scratch).unwrap().unwrap();
+    assert_eq!(first[0], i64::MIN);
+    assert_eq!(second[0], i64::MAX);
+    assert!(long_buffer(&mut fs, &path, n - 1, &mut scratch).unwrap().is_none());
+    assert!(long_buffer(&mut fs, &path, usize::MAX, &mut scratch).unwrap().is_none());
+    bytes[2] = 4;
+    save(&bytes);
+    assert!(long_buffer(&mut fs, &path, n, &mut scratch).unwrap().is_none());
 }
 
 #[test]
