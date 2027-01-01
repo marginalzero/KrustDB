@@ -1419,7 +1419,8 @@ fn grouped(store: &mut Archive, plan: &Plan, batches: &mut [Batch], prep: Prepar
     {
         vec![rows]
     } else {
-        let parts = partition(&keys, batches, &jobs, repeated_input(plan), rank::just_counts(plan));
+        let candidates = if deferred.is_empty() { None } else { rank::replay_candidates(&keys, plan, batches, &jobs) };
+        let parts = candidates.unwrap_or_else(|| partition(&keys, batches, &jobs, repeated_input(plan), rank::just_counts(plan)));
         if let Some(top) = rank::counts(store, plan, batches, &parts, &deferred, &sizes)? {
             skip = 0;
             vec![top]

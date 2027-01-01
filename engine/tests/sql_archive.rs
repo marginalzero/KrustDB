@@ -474,6 +474,61 @@ fn sparse_text_filters_validate_once_and_keep_projected_spellings_query_local() 
 }
 
 #[test]
+fn count_ranked_measures_include_every_row_of_competing_pairs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 550_013usize;
+    fs::write(root.join("columns"), format!("KrustColumns1 counters\n{n} {n}\ncustomer long\nkind long\nvalue long\n")).unwrap();
+    let mut sums = [0i128; 3];
+    let mut counts = [0i64; 3];
+    for part in 0..2 {
+        let path = root.join(part.to_string());
+        fs::create_dir(&path).unwrap();
+        let mut customers = Vec::new();
+        let mut kinds = Vec::new();
+        let mut values = Vec::new();
+        for i in 0..n {
+            let value = (i * 2 + part) as i64 - n as i64;
+            let group = match i % 64 {
+                0..6 => Some(0),
+                6..10 => Some(1),
+                10..13 => Some(2),
+                _ => None,
+            };
+            if let Some(k) = group {
+                customers.push([7, 7, 9][k]);
+                kinds.push([1, 2, 1][k]);
+                sums[k] += i128::from(value);
+                counts[k] += 1;
+            } else {
+                customers.push((i / 8 + part * 100_000 + 256) as i32);
+                kinds.push((i % 8) as u8);
+            }
+            values.push(value);
+        }
+        vector(&path, "0", Column::Ints(customers.into()));
+        vector(&path, "1", Column::Bytes(kinds.into()));
+        vector(&path, "2", Column::Longs(values.into()));
+    }
+    let q = "SELECT customer,kind,COUNT(*) AS c,SUM(value),AVG(value+1) FROM counters GROUP BY customer,kind ORDER BY c DESC LIMIT 2 OFFSET 1";
+    let expected: Vec<_> = [(1, 7, 2), (2, 9, 1)].into_iter().map(|(i, customer, kind)| {
+        vec![N(customer), N(kind), N(counts[i]), decimal(sums[i]), Double((sums[i] + i128::from(counts[i])) as f64 / counts[i] as f64)]
+    }).collect();
+    for use_index in [false, true] {
+        if use_index { Archive::build_index(root).unwrap(); }
+        let mut reader = Archive::open(root, 64 << 20).unwrap();
+        for _ in 0..2 { assert_eq!(reader.query(q).unwrap().rows, expected); }
+        // Splitting a common component into near-unique tuples makes
+        // the bucket bound inconclusive. All boundary ties still count.
+        let ties = reader.query("SELECT customer,value,COUNT(*) AS c,SUM(kind) FROM counters GROUP BY customer,value ORDER BY c DESC LIMIT 9").unwrap();
+        assert_eq!(ties.rows.len(), 9);
+        for (i, row) in ties.rows.iter().enumerate() {
+            assert_eq!(row, &vec![N(7), N((i * 2) as i64 - n as i64), N(1), decimal(if i < 6 { 1 } else { 2 })]);
+        }
+    }
+}
+
+#[test]
 fn large_dictionaries_validate_multibyte_sequences_across_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -486,6 +486,30 @@ fn component_candidates(ids: &super::Codes, jobs: &[Work], n: usize, k: usize, b
     Some((subset, threshold))
 }
 
+/// Reduce the rows retained for later measure replay. Every tuple hashes
+/// to a single component bucket. If the kth exact count is strictly above
+/// the largest omitted bucket, no winner or boundary tie can be missing.
+/// Keep individual rows so sums and averages see every contributing value.
+pub(super) fn replay_candidates(
+    keys: &[Scalar], plan: &Plan, batches: &[Batch], jobs: &[Work],
+) -> Option<Partitioned> {
+    let &[(index, true)] = plan.order.as_slice() else { return None; };
+    let k = plan.skip.saturating_add(plan.take);
+    if keys.len() < 2 || plan.fields[index] != Field::Count || plan.having.is_some()
+        || !(1..=64).contains(&k) || !keys.iter().all(|x| matches!(x, Scalar::Code(..) | Scalar::Number(..)))
+    {
+        return None;
+    }
+    let n: usize = jobs.iter().map(|j| j.range.len()).sum();
+    let ids = keys.iter().filter_map(|key| codes(key, batches)).max_by_key(|c| c.len)?;
+    if n < 1_000_000 || ids.len < 65_536 { return None; }
+    let (subset, threshold) = component_candidates(ids, jobs, n, k, false)?;
+    if subset.iter().map(|j| j.range.len()).sum::<usize>() > n / 2 { return None; }
+    let parts = partition(keys, batches, &subset, None, false);
+    let best = best_counts(plan, batches, &parts, true, k, 0);
+    (best.len() == k && best.iter().all(|e| e.weight > threshold)).then_some(parts)
+}
+
 /// Neither the frequency of a compound key nor the distinct count in a
 /// group can exceed the frequency of a component. Rank only promising
 /// buckets, but fall back if any omitted bucket could tie the last winner.
