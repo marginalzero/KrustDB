@@ -34,7 +34,7 @@ pub struct Archive {
     blocks: BlockCache,
     block_budget: usize,
     pages: HashMap<(usize, usize), (Arc<Page>, u64)>,
-    codes: HashMap<usize, (Arc<codes::Codes>, u64)>,
+    codes: HashMap<usize, (codes::Cached, u64)>,
     runs: HashMap<usize, (Arc<runs::Runs>, u64)>,
     probe: Option<probe::Cached>,
     tiles: HashMap<(usize, usize), tiles::Tiles>,

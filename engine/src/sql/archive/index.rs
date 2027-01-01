@@ -270,7 +270,7 @@ impl Archive {
                 // row of this column. Bind those immutable inputs before
                 // fetching raw pages can evict them from a small cache.
                 None => self.codes.get(&c).is_some_and(|(codes, _)| {
-                    codes.ids.iter().all(|v| !v.is_empty())
+                    codes.complete()
                         && (0..self.rows.len()).any(|p| !self.pages.contains_key(&(p, c)))
                 }),
             };
@@ -306,10 +306,10 @@ impl Archive {
             let codes = if let Some(ids) = &batches[0].codes[c] {
                 ids.clone()
             } else if let Some((codes, age)) = self.codes.get_mut(&c)
-                && needed.iter().zip(&codes.ids).all(|(&want, page)| !want || !page.is_empty())
+                && codes.covers(&needed)
             {
                 *age = self.tick;
-                codes.clone()
+                codes.read()
             } else {
                 let path = self.root.join("scan").join(c.to_string());
                 let dense_domain = self.index.as_ref().is_some_and(|i| i.columns[c] & DENSE_IDS != 0);

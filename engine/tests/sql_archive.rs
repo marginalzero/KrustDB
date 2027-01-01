@@ -563,9 +563,9 @@ fn count_ranked_measures_include_every_row_of_competing_pairs() {
     let expected: Vec<_> = [(1, 7, 2), (2, 9, 1)].into_iter().map(|(i, customer, kind)| {
         vec![N(customer), N(kind), N(counts[i]), decimal(sums[i]), Double((sums[i] + i128::from(counts[i])) as f64 / counts[i] as f64)]
     }).collect();
-    for use_index in [false, true] {
+    for (use_index, target) in [(false, usize::MAX), (false, 64 << 20), (true, usize::MAX)] {
         if use_index { Archive::build_index(root).unwrap(); }
-        let mut reader = Archive::open(root, 64 << 20).unwrap();
+        let mut reader = Archive::open_with_memory_target(root, 64 << 20, target).unwrap();
         for _ in 0..2 { assert_eq!(reader.query(q).unwrap().rows, expected); }
         // Splitting a common component into near-unique tuples makes
         // the bucket bound inconclusive. All boundary ties still count.
@@ -1850,6 +1850,46 @@ fn sparse_text_keys_read_new_rows_after_changing_the_first_filter() {
     for budget in [1 << 20, 4 << 20] {
         let mut reader = Archive::open(root, budget).unwrap();
         for i in [0, 1, 2, 1, 0, 3, 7, 8, 7, 9, 4, 5, 6, 0, 1] {
+            assert_eq!(reader.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(reader.cached_bytes() <= budget);
+        }
+        reader.clear();
+        assert_eq!(reader.cached_bytes(), 0);
+    }
+}
+
+#[test]
+fn sparse_equality_inputs_are_reusable_across_group_filters_and_projections() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 200_017;
+    fs::write(root.join("columns"), format!("KrustColumns1 t\n{n} {n}\nlabel text\nkey_id long\nkind long\n")).unwrap();
+    for p in 0..2 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let labels = (0..n).map(|i| if i % 9 == 0 { (i / 9 % 5) as u8 } else { p as u8 }).collect();
+        let (offsets, names) = if p == 0 { ([0, 0, 1, 3, 6, 7], "abbccca") } else { ([0, 1, 1, 3, 6, 7], "abbccca") };
+        vector(&path, "0", Column::Bytes(labels));
+        vector(&path, "0.off", Column::Ints(offsets.to_vec().into()));
+        vector(&path, "0.str", Column::Bytes(names.as_bytes().to_vec().into()));
+        vector(&path, "1", Column::Longs((0..n).map(|i| (i / 3 + p * 5000) as i64 * 100_003).collect()));
+        vector(&path, "2", Column::Bytes((0..n).map(|i| u8::from(i % 11 == 0)).collect()));
+    }
+    let queries = [
+        "SELECT label,COUNT(DISTINCT key_id) FROM t WHERE label <> '' GROUP BY label ORDER BY 2 DESC",
+        "SELECT label,COUNT(*),COUNT(DISTINCT key_id) FROM t GROUP BY label ORDER BY 2 DESC",
+        "SELECT kind,label,COUNT(DISTINCT key_id) FROM t WHERE label <> '' GROUP BY kind,label ORDER BY 3 DESC",
+        "SELECT label,COUNT(*) FROM t WHERE label = '' GROUP BY label ORDER BY 2",
+        "SELECT COUNT(DISTINCT label),COUNT(DISTINCT key_id) FROM t",
+        "SELECT COUNT(*),SUM(key_id) FROM t WHERE label = 'a'",
+        "SELECT label,COUNT(DISTINCT key_id) FROM t WHERE kind = 1 GROUP BY label ORDER BY 2 DESC LIMIT 3",
+        "SELECT label,COUNT(*) FROM t GROUP BY label ORDER BY label LIMIT 2",
+    ];
+    let mut reader = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| reader.query(q).unwrap()).collect();
+    for budget in [1 << 20, 2 << 20, 8 << 20] {
+        let mut reader = Archive::open(root, budget).unwrap();
+        for i in [0, 1, 0, 2, 2, 3, 4, 5, 6, 7, 1, 0] {
             assert_eq!(reader.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
             assert!(reader.cached_bytes() <= budget);
         }

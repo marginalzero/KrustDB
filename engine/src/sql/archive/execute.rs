@@ -722,6 +722,13 @@ fn prepare(
         // Choose the dense path from the current query's coverage so warm
         // repeats need no unrelated query to populate their input codes.
         let dense = n >= total.div_ceil(20);
+        // When the grouping needs a dictionary plus another complete
+        // key, a sparse code vector can avoid rebuilding one on each
+        // scan. Retain only the original column identities.
+        let share = store.index.is_none() && !store.constrained
+            && plan.keys.iter().any(|k| matches!(k, Scalar::Text(_)))
+            && plan.keys.iter().all(|k| matches!(k, Scalar::Text(_) | Scalar::Number(..)))
+            && (plan.keys.len() > 1 || plan.fields.iter().any(|f| matches!(f, Field::Distinct(_))));
         let mut encoded = Vec::new();
         for x in plan.keys.iter().chain(plan.fields.iter().filter_map(|f| {
             if let Field::Distinct(x) = f { Some(x) } else { None }
@@ -734,7 +741,7 @@ fn prepare(
                 let categorical = store.columns[*c].1 && batches.iter().all(|b| {
                     b.pages[*c].as_ref().and_then(|p| p.text.as_ref()).is_some_and(|d| d.len() <= 256)
                 });
-                store.encode(batches, *c, dense || categorical);
+                store.encode(batches, *c, dense || categorical, share);
                 encoded.push(*c);
             }
         }
@@ -1092,6 +1099,32 @@ impl<'a> Packed<'a> {
                 let (a, b) = (&c0.ids[part][..], &c1.ids[part][..]);
                 visit!(|i: usize| u64::from(a[i]) | (u64::from(b[i]) << s1));
             }
+            [(Piece::Raw(c0, lo0), 0), (Piece::Raw(c1, lo1), s1)] => {
+                let left = &batches[part].page(*c0).values;
+                let right = &batches[part].page(*c1).values;
+                macro_rules! pair {
+                    ($a:expr, $b:expr) => {{
+                        let (a, b) = (&$a[..], &$b[..]);
+                        visit!(|i: usize| i64::from(a[i]).abs_diff(*lo0) | (i64::from(b[i]).abs_diff(*lo1) << s1));
+                    }};
+                }
+                macro_rules! second {
+                    ($a:expr) => {
+                        match right {
+                            Numbers::Byte(b) => pair!($a, b),
+                            Numbers::Short(b) => pair!($a, b),
+                            Numbers::Int(b) => pair!($a, b),
+                            Numbers::Long(_) => {}
+                        }
+                    };
+                }
+                match left {
+                    Numbers::Byte(a) => second!(a),
+                    Numbers::Short(a) => second!(a),
+                    Numbers::Int(a) => second!(a),
+                    Numbers::Long(_) => {}
+                }
+            }
             [(Piece::Code(c0), 0), (Piece::Minute(mc), s1), (Piece::Code(c2), s2)] => {
                 let (a, b) = (&c0.ids[part][..], &c2.ids[part][..]);
                 let mp = batches[part].page(*mc);
@@ -1425,7 +1458,7 @@ fn ensure_measures(
                 let categorical = store.columns[*c].1 && batches.iter().all(|b| {
                     b.pages[*c].as_ref().and_then(|p| p.text.as_ref()).is_some_and(|d| d.len() <= 256)
                 });
-                store.encode(batches, *c, dense || categorical);
+                store.encode(batches, *c, dense || categorical, false);
             }
         }
     }
@@ -1544,6 +1577,30 @@ fn output_groups(store: &mut Archive, plan: &Plan, winners: Vec<Vec<Winner<'_>>>
 fn count_comparison(page: &Page, range: Range<usize>, op: BinaryOp, v: i64) -> usize {
     if let Some(all) = constant_test(page, &Test::Compare(op, v)) {
         return if all { range.len() } else { 0 };
+    }
+    if let Numbers::Byte(xs) = &page.values && matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+        && !page.blocks.is_empty()
+    {
+        // Combine neighboring undecided blocks into one vector scan.
+        // Constant blocks and disjoint ranges need no payload access.
+        let mut count = 0;
+        let mut pending = range.start;
+        let first = range.start / BLOCK_ROWS;
+        let blocks = &page.blocks[first..range.end.div_ceil(BLOCK_ROWS)];
+        for (at, &(lo, hi)) in blocks.iter().enumerate() {
+            if lo != hi && (lo..=hi).contains(&v) { continue; }
+            let i = first + at;
+            let start = (i * BLOCK_ROWS).max(range.start);
+            if start > pending {
+                count += simd::count_cmp_u8(&xs[pending..start], BinaryOp::Eq, v);
+            }
+            pending = ((i + 1) * BLOCK_ROWS).min(range.end);
+            if lo == v { count += pending - start; }
+        }
+        if pending < range.end {
+            count += simd::count_cmp_u8(&xs[pending..range.end], BinaryOp::Eq, v);
+        }
+        return if op == BinaryOp::Eq { count } else { range.len() - count };
     }
     let scan = |r: Range<usize>| match &page.values {
         Numbers::Byte(xs) => simd::count_cmp_u8(&xs[r], op, v),
@@ -1706,6 +1763,27 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_counts_merge_ambiguous_blocks_and_clip_both_ends() {
+        use super::{BinaryOp, Numbers, Page, count_comparison, BLOCK_ROWS};
+        let mut data = vec![7u8; 9 * BLOCK_ROWS + 47];
+        for (i, byte) in data.iter_mut().enumerate() {
+            if matches!(i / BLOCK_ROWS, 1 | 2 | 3 | 5 | 8 | 9) {
+                *byte = (i % 13) as u8;
+            } else if i / BLOCK_ROWS == 4 {
+                *byte = 0;
+            }
+        }
+        let page = Page::from_validated(Numbers::Byte(data.clone().into()), None);
+        for range in [0..data.len(), 77..data.len() - 10, 1021..2177, (8 * BLOCK_ROWS)..data.len(), 2..2] {
+            for v in [-1i64, 0, 1, 7, 12, 13, 255, 256] {
+                let count = data[range.clone()].iter().filter(|&&b| i64::from(b) == v).count();
+                assert_eq!(count_comparison(&page, range.clone(), BinaryOp::Eq, v), count);
+                assert_eq!(count_comparison(&page, range.clone(), BinaryOp::NotEq, v), range.len() - count);
+            }
+        }
+    }
+
     use super::{Arc, Batch, Groups, Numbers, Page, Partitioned, Row, Scalar, Tagged, Work, job_step};
 
     #[test]

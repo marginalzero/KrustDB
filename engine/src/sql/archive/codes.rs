@@ -12,6 +12,140 @@ pub(super) struct Codes {
     pub(super) dense_domain: bool,
 }
 
+/// A compressed copy of the physical equality vector. Keep one presence
+/// bit per row and the original code wherever it differs from the most
+/// common code on a page. Every code can be recovered without filters.
+pub(super) struct Exceptions {
+    rows: usize,
+    common: u32,
+    mask: Vec<u64>,
+    other: Vec<u32>,
+}
+
+impl Exceptions {
+    fn candidate(xs: &[u32]) -> (u32, usize, usize) {
+        let sample = || xs.iter().step_by(xs.len().div_ceil(256).max(1));
+        let (mut key, mut vote) = (xs[0], 0);
+        for &x in sample() {
+            if vote == 0 { key = x; }
+            if x == key { vote += 1; } else { vote -= 1; }
+        }
+        (key, sample().filter(|&&x| x == key).count(), sample().len())
+    }
+
+    fn pack(xs: &[u32], common: u32) -> Self {
+        let mut mask = Vec::with_capacity(xs.len().div_ceil(64));
+        let mut other = Vec::with_capacity(xs.len() / 8);
+        for chunk in xs.chunks(64) {
+            let mut word = 0u64;
+            for (i, &x) in chunk.iter().enumerate() {
+                if x != common {
+                    word |= 1u64 << i;
+                    other.push(x);
+                }
+            }
+            mask.push(word);
+        }
+        other.shrink_to_fit();
+        Self { rows: xs.len(), common, mask, other }
+    }
+
+    fn expand(&self) -> Vec<u32> {
+        let mut out = vec![self.common; self.rows];
+        let mut next = 0;
+        for (i, &mask) in self.mask.iter().enumerate() {
+            let mut word = mask;
+            while word != 0 {
+                out[64 * i + word.trailing_zeros() as usize] = self.other[next];
+                next += 1;
+                word &= word - 1;
+            }
+        }
+        debug_assert_eq!(next, self.other.len());
+        out
+    }
+}
+
+pub(super) enum Cached {
+    Direct(Arc<Codes>),
+    Sparse { pages: Vec<Exceptions>, len: usize, empty: Option<u32>, dense_domain: bool },
+}
+
+impl Cached {
+    fn compress(codes: &Codes, budget: usize) -> Option<Self> {
+        let bytes = codes.size();
+        // Reserve space for the other uncompressed key. Only try a
+        // sparse encoding when it could let both columns stay resident.
+        let spare = budget.checked_sub(bytes)?;
+        if bytes < 1 << 20 || spare >= bytes || spare < bytes / 32
+            || codes.ids.iter().any(Vec::is_empty) || !crate::memory::fits_scratch(bytes)
+        {
+            return None;
+        }
+        let estimates: Vec<_> = codes.ids.iter().map(|xs| Exceptions::candidate(xs)).collect();
+        let present: usize = estimates.iter().map(|x| x.1).sum();
+        let total: usize = estimates.iter().map(|x| x.2).sum();
+        if present * 3 <= total * 2 { return None; }
+        let pages = pool::collect_parallel(codes.ids.len(), |i| Exceptions::pack(&codes.ids[i], estimates[i].0));
+        let compressed = Self::Sparse { pages, len: codes.len, empty: codes.empty, dense_domain: codes.dense_domain };
+        (compressed.size() <= spare).then_some(compressed)
+    }
+
+    pub(super) fn size(&self) -> usize {
+        match self {
+            Self::Direct(codes) => codes.size(),
+            Self::Sparse { pages, .. } => pages.capacity() * size_of::<Exceptions>()
+                + pages.iter().map(|p| p.mask.capacity() * 8 + p.other.capacity() * 4).sum::<usize>(),
+        }
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        match self {
+            Self::Direct(codes) => codes.ids.iter().all(|v| !v.is_empty()),
+            Self::Sparse { .. } => true,
+        }
+    }
+
+    pub(super) fn covers(&self, needed: &[bool]) -> bool {
+        match self {
+            Self::Direct(codes) => needed.iter().zip(&codes.ids).all(|(&want, page)| !want || !page.is_empty()),
+            Self::Sparse { .. } => true,
+        }
+    }
+
+    pub(super) fn read(&self) -> Arc<Codes> {
+        match self {
+            Self::Direct(codes) => codes.clone(),
+            Self::Sparse { pages, len, empty, dense_domain } => {
+                let ids = pool::collect_parallel(pages.len(), |i| pages[i].expand());
+                Arc::new(Codes { ids, len: *len, empty: *empty, dense_domain: *dense_domain })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_code_masks_round_trip_repetition_partial_words_and_unused_ids() {
+    let pages: Vec<_> = [1usize, 63, 64, 65, 1027, 300_007].iter().map(|&n| {
+        (0..n).map(|i| if i % 7 == 3 { i as u32 + 500 } else { 191 }).collect::<Vec<u32>>()
+    }).collect();
+    let source = Codes { ids: pages, len: 400_000, empty: Some(9), dense_domain: false };
+    let budget = source.size() + source.size() / 4;
+    let cache = Cached::compress(&source, budget).unwrap();
+    assert!(cache.size() + source.size() <= budget);
+    let copy = cache.read();
+    assert_eq!(source.ids, copy.ids);
+    assert_eq!(source.len, copy.len);
+    assert_eq!(source.empty, copy.empty);
+    assert!(!copy.dense_domain);
+    assert!(Cached::compress(&source, source.size()).is_none());
+    assert!(Cached::compress(&source, 2 * source.size()).is_none());
+    let mut partial = source;
+    partial.ids[1].clear();
+    assert!(Cached::compress(&partial, budget).is_none());
+}
+
 /// Translate partition-local dictionaries without sharing a mutable table
 /// across workers. Partition by low hash bits, probe by higher bits and
 /// compare actual keys on collisions. IDs are dense across all buckets.
@@ -286,20 +420,24 @@ impl Archive {
     // those immutable inputs under the same budget as complete columns.
     // Replacement must retire the previous charge exactly once.
     pub(super) fn cache_codes(&mut self, col: usize, codes: &Arc<Codes>) {
+        self.keep_codes(col, Cached::Direct(codes.clone()));
+    }
+
+    fn keep_codes(&mut self, col: usize, codes: Cached) {
         let bytes = codes.size();
         if bytes > self.capacity { return; }
         if let Some((old, _)) = self.codes.remove(&col) { self.used -= old.size(); }
         if self.reserve(bytes) {
-            self.codes.insert(col, (codes.clone(), self.tick));
+            self.codes.insert(col, (codes, self.tick));
         }
     }
 
-    pub(super) fn encode(&mut self, batches: &mut [Batch], col: usize, dense: bool) {
+    pub(super) fn encode(&mut self, batches: &mut [Batch], col: usize, dense: bool, share: bool) {
         let codes = if let Some((codes, age)) = self.codes.get_mut(&col)
-            && codes.ids.iter().all(|page| !page.is_empty())
+            && codes.complete()
         {
             *age = self.tick;
-            Arc::clone(codes)
+            codes.read()
         } else {
             // Never fetch pruned partitions or encode most of a column for
             // a selective scan. The general hash path handles sparse inputs.
@@ -311,7 +449,11 @@ impl Archive {
                 ids
             };
             let codes = Arc::new(codes);
-            self.cache_codes(col, &codes);
+            if share && let Some(compact) = Cached::compress(&codes, self.capacity) {
+                self.keep_codes(col, compact);
+            } else {
+                self.cache_codes(col, &codes);
+            }
             codes
         };
         for b in batches { b.codes[col] = Some(codes.clone()); }

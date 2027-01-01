@@ -501,9 +501,18 @@ pub(super) fn replay_candidates(
         return None;
     }
     let n: usize = jobs.iter().map(|j| j.range.len()).sum();
-    let ids = keys.iter().filter_map(|key| codes(key, batches)).max_by_key(|c| c.len)?;
-    if n < 1_000_000 || ids.len < 65_536 { return None; }
-    let (subset, threshold) = component_candidates(ids, jobs, n, k, false)?;
+    if n < 1_000_000 { return None; }
+    let (subset, threshold) = match keys.iter().filter_map(|key| codes(key, batches)).max_by_key(|c| c.len) {
+        Some(ids) if ids.len >= 65_536 => component_candidates(ids, jobs, n, k, false)?,
+        None if keys.len() == 2 => {
+            // A raw pair may fit exactly in a single word. Its full
+            // histogram obeys the same upper bound as a component.
+            let packed = Packed::build(keys, batches)?;
+            if packed.1 < 16 { return None; }
+            packed_candidates(&packed, batches, jobs, n)?
+        }
+        _ => return None,
+    };
     if subset.iter().map(|j| j.range.len()).sum::<usize>() > n / 2 { return None; }
     let parts = partition(keys, batches, &subset, None, false);
     let best = best_counts(plan, batches, &parts, true, k, 0);
