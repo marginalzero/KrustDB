@@ -19,6 +19,8 @@ pub(super) const RUNS: u8 = 16;
 // This flag applies to text. Numeric columns use the bit for runs.
 pub(super) const OCCUPANCY: u8 = RUNS;
 pub(super) const CLUSTERED: u8 = 32;
+// Only text columns have dictionary offsets.
+pub(super) const DELTAS: u8 = CLUSTERED;
 pub(super) const GRAM_ENDS: u8 = 64;
 // The column type disambiguates this bit. Only text has gram endpoints.
 pub(super) const BLOOM: u8 = GRAM_ENDS;
@@ -152,6 +154,9 @@ impl Archive {
             }
             if text && super::grams::build(stage, c, &batches).map_err(|e| e.to_string())? {
                 *entry |= GRAMS | GRAM_ENDS;
+            }
+            if text && super::offsets::build(stage, c, &batches).map_err(|e| e.to_string())? {
+                *entry |= DELTAS;
             }
             let codes = if text {
                 Codes::strings(&batches, c)

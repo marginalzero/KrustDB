@@ -5,6 +5,7 @@ mod execute;
 mod grams;
 mod index;
 mod occupancy;
+mod offsets;
 mod ordinal;
 mod plan;
 mod probe;
@@ -166,22 +167,29 @@ impl Page {
         Self::load_with_buffer(path, rows, text, offsets_only, None)
     }
 
-    fn load_with_buffer(
-        path: &Path, rows: usize, text: bool, offsets_only: bool, buffer: Option<(&mut Arc<Vec<u8>>, usize)>,
-    ) -> Result<Self> {
-        let vector = |p: &Path| match storage::load_value_in(&mut crate::fs::RealFs::scan(), p).map_err(|e| format!("{}: {e}", p.display()))? {
+    fn vector(p: &Path) -> Result<Column> {
+        match storage::load_value_in(&mut crate::fs::RealFs::scan(), p).map_err(|e| format!("{}: {e}", p.display()))? {
             Value::Vector(v) => Ok(v),
             _ => Err(format!("{}: expected a vector", p.display())),
-        };
-        let values = match vector(path)? {
+        }
+    }
+
+    fn numbers(path: &Path, rows: usize) -> Result<Numbers> {
+        Ok(match Self::vector(path)? {
             Column::Bytes(v) if v.len() == rows => Numbers::Byte(v),
             Column::Shorts(v) if v.len() == rows => Numbers::Short(v),
             Column::Ints(v) if v.len() == rows => Numbers::Int(v),
             Column::Longs(v) if v.len() == rows => Numbers::Long(v),
             _ => return Err(format!("{}: invalid physical column or row count", path.display())),
-        };
+        })
+    }
+
+    fn load_with_buffer(
+        path: &Path, rows: usize, text: bool, offsets_only: bool, buffer: Option<(&mut Arc<Vec<u8>>, usize)>,
+    ) -> Result<Self> {
+        let values = Self::numbers(path, rows)?;
         let text = if text {
-            let Column::Ints(offsets) = vector(&path.with_extension("off"))? else {
+            let Column::Ints(offsets) = Self::vector(&path.with_extension("off"))? else {
                 return Err("invalid dictionary offsets".into());
             };
             if offsets.len() < 2 || offsets.len() > rows + 1 || offsets[0] != 0 || !offsets.is_sorted()
@@ -200,7 +208,7 @@ impl Page {
                 {
                     data
                 } else {
-                    let Column::Bytes(data) = vector(&data_path)? else { return Err("invalid dictionary bytes".into()); };
+                    let Column::Bytes(data) = Self::vector(&data_path)? else { return Err("invalid dictionary bytes".into()); };
                     data
                 };
                 // Check the contiguous payload in bulk. An individually
@@ -505,6 +513,15 @@ impl Archive {
                 }
             }
         }
+        let file;
+        let compact = if offsets_only && !missing.is_empty() && let &[c] = fields && self.columns[c].1
+            && self.index.as_ref().is_some_and(|i| i.columns[c] & index::DELTAS != 0)
+        {
+            use crate::fs::{FileSystem, RealFs};
+            let path = self.root.join("scan").join(format!("{c}.offsets"));
+            file = RealFs::scan().map(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(offsets::parts(file.bytes(), c, &self.rows).map_err(|e| format!("{}: {e}", path.display()))?)
+        } else { None };
         // A fixed worker stride can give all the large text payloads to
         // one worker. Pull pages as readers finish but admit in plan order.
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -514,6 +531,9 @@ impl Archive {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let ((p, c), ref window) = wave[i];
                 let path = self.root.join(p.to_string()).join(c.to_string());
+                if let Some(frames) = &compact {
+                    return (i, offsets::page(&path, self.rows[p], frames[p]));
+                }
                 if let Some(range) = window {
                     let bounds = self.index.as_ref().unwrap().ranges[c][p];
                     return (i, Page::window(&path, self.rows[p], range.clone(), bounds));

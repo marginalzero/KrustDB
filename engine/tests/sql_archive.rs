@@ -1608,6 +1608,57 @@ fn ordered_equality_frames_keep_partial_reads_empty_spellings_and_global_identit
 }
 
 #[test]
+fn compact_dictionary_offsets_match_random_access_and_full_spelling_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 140_003;
+    fs::write(root.join("columns"), format!("KrustColumns1 t\n{n} {n}\nid long\nname text\n")).unwrap();
+    for p in 0..2 {
+        let folder = root.join(p.to_string());
+        fs::create_dir(&folder).unwrap();
+        let mut bytes = Vec::new();
+        let mut offsets = vec![0];
+        for i in 0..n {
+            if i % 997 == 0 {
+                bytes.resize(bytes.len() + 254 + i % 3, b'X');
+            } else if i % 31 != 0 {
+                bytes.extend_from_slice(format!("{p}-é-{i}").as_bytes());
+            }
+            offsets.push(bytes.len() as i32);
+        }
+        let names = (0..n).map(|i| ((i * 13 + p) % n) as i32).collect();
+        let keys = (0..n).map(|i| ((i / 10_001 + p) % 6) as u8).collect();
+        vector(&folder, "0", Column::Bytes(keys));
+        vector(&folder, "1", Column::Ints(names));
+        vector(&folder, "1.off", Column::Ints(offsets.into()));
+        vector(&folder, "1.str", Column::Bytes(bytes.into()));
+    }
+    let queries = [
+        "SELECT id,AVG(OCTET_LENGTH(name)),COUNT(*) FROM t WHERE name <> '' GROUP BY id HAVING COUNT(*) > 1000 ORDER BY 2 DESC",
+        "SELECT id,SUM(OCTET_LENGTH(name)) FROM t GROUP BY id ORDER BY 1",
+        "SELECT COUNT(*) FROM t WHERE name LIKE '%é-123%'",
+        "SELECT name,id FROM t WHERE id = 4 LIMIT 10",
+        "SELECT SUM(OCTET_LENGTH(name)) FROM t WHERE id = 3",
+    ];
+    let mut db = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| db.query(q).unwrap()).collect();
+    Archive::build_index(root).unwrap();
+    let path = root.join("scan/1.offsets");
+    let mut data = fs::read(&path).unwrap();
+    assert!(data.starts_with(b"OFF1"));
+    for budget in [0, 1024, 32 << 20] {
+        let mut reader = Archive::open(root, budget).unwrap();
+        for i in (0..queries.len()).chain((0..queries.len()).rev()) {
+            assert_eq!(reader.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(reader.cached_bytes() <= budget);
+        }
+    }
+    *data.last_mut().unwrap() ^= 1;
+    fs::write(path, data).unwrap();
+    assert!(Archive::open(root, 0).unwrap().query(queries[0]).is_err());
+}
+
+#[test]
 fn failed_index_build_does_not_publish_partial_data() {
     let dir = fixture();
     let root = dir.path();
