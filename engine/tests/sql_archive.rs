@@ -261,6 +261,55 @@ fn minute_buckets_preserve_pre_epoch_times_and_deep_offsets() {
 }
 
 #[test]
+fn dense_time_bins_skip_holes_before_limits_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 readings\n1009 1009 1009 1009\nts long\nflag long\n").unwrap();
+    let mut all = Vec::new();
+    for p in 0..4 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let times: Vec<i64> = (0..1009).map(|i| match p {
+            0 => i % 251,
+            1 => -101 - (i % 109) * 121,
+            2 => -17000 + (i % 91) * 661,
+            _ => i % 11 - 3601,
+        }).collect();
+        all.extend(times.iter().enumerate().filter(|(i, _)| i % 4 != 0).map(|(_, &t)| t));
+        let column = match p {
+            0 => Column::Bytes(times.iter().map(|&t| t as u8).collect()),
+            1 => Column::Shorts(times.iter().map(|&t| t as i16).collect()),
+            2 => Column::Ints(times.iter().map(|&t| t as i32).collect()),
+            _ => Column::Longs(times.into()),
+        };
+        vector(&path, "0", column);
+        vector(&path, "1", Column::Bytes((0..1009).map(|i| (i % 4) as u8).collect()));
+    }
+    for indexed in [false, true] {
+        if indexed { Archive::build_index(root).unwrap(); }
+        let mut db = Archive::open(root, 4 << 20).unwrap();
+        for name in ["MINUTE_START", "MINUTE_OF_HOUR"] {
+            let mut counts = std::collections::BTreeMap::<i64, i64>::new();
+            for &time in &all {
+                let m = time.div_euclid(60);
+                let k = if name == "MINUTE_START" { m * 60 } else { m.rem_euclid(60) };
+                *counts.entry(k).or_default() += 1;
+            }
+            let mut expected: Vec<_> = counts.into_iter().filter(|&(_, n)| n > 6)
+                .map(|(k, n)| vec![N(k), N(n)]).collect();
+            assert!(expected.len() >= 20);
+            for order in ["ASC", "DESC"] {
+                if order == "DESC" { expected.reverse(); }
+                let query = format!(
+                    "SELECT {name}(ts) AS t,COUNT(*) FROM readings WHERE flag <> 0 GROUP BY t HAVING COUNT(*) > 6 ORDER BY t {order},2 LIMIT 13 OFFSET 7"
+                );
+                assert_eq!(db.query(&query).unwrap().rows, expected[7..20]);
+            }
+        }
+    }
+}
+
+#[test]
 fn rejects_unsupported_queries_and_malformed_dictionaries() {
     let dir = fixture();
     let mut db = Archive::open(dir.path(), 0).unwrap();

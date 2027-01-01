@@ -56,7 +56,9 @@ impl Bin {
 enum Reduction<'a> {
     Count,
     Key,
-    ByteKey,
+    // This key is the only grouping dimension. Its positive step makes
+    // the bin index an exact order key even if some bins are empty.
+    Ordered(i128, i128),
     RunKey(&'a [i64], i64),
     Sum(Vec<i128>),
     Distinct(&'a Codes, FlatGroupTable<u64>, Vec<u32>),
@@ -151,7 +153,7 @@ pub(super) fn filtered_counts<'a>(
             if !compare(*op, value as i64, *bound) { bin.count = 0; }
         }
         let state: Vec<_> = plan.fields.iter().map(|f| {
-            if matches!(f, Field::Count) { Reduction::Count } else { Reduction::ByteKey }
+            if matches!(f, Field::Count) { Reduction::Count } else { Reduction::Ordered(0, 1) }
         }).collect();
         return Ok(Some(finish(plan, batches, &bins, &state)));
     }
@@ -233,7 +235,7 @@ fn finish<'a>(plan: &Plan, batches: &'a [Batch], bins: &[Bin], state: &[Reductio
         let f = &plan.fields[i];
         let cell = match &state[i] {
             Reduction::Count => Cell::Number(i128::from(b.count)),
-            Reduction::ByteKey => Cell::Number(id as i128),
+            Reduction::Ordered(base, step) => Cell::Number(base + id as i128 * step),
             Reduction::RunKey(keys, delta) => Cell::Number(i128::from(keys[id]) + i128::from(*delta)),
             Reduction::Key => f.input().unwrap().at(batches, b.first),
             Reduction::Sum(sums) if matches!(f, Field::Avg(_)) => {
@@ -248,7 +250,9 @@ fn finish<'a>(plan: &Plan, batches: &'a [Batch], bins: &[Bin], state: &[Reductio
         bins[i].count != 0 && plan.having.is_none_or(|(op, v)| compare(op, i64::from(bins[i].count), v))
     });
     let k = plan.skip.saturating_add(plan.take);
-    let ids = if let &[(i, desc)] = plan.order.as_slice() && matches!(plan.fields[i], Field::Count)
+    let ids = if let Some(&(i, desc)) = plan.order.first() && matches!(state[i], Reduction::Ordered(..)) {
+        if desc { selected.rev().take(k).collect() } else { selected.take(k).collect() }
+    } else if let &[(i, desc)] = plan.order.as_slice() && matches!(plan.fields[i], Field::Count)
         && (1..=4096).contains(&k)
     {
         // Bound temporary storage and bypass dynamic field lookup for
@@ -301,9 +305,24 @@ fn pairs_by_codes(groups: usize, distinct: &Codes, jobs: &[Work], ids: &Codes) -
     pairs::<false>(groups, distinct, jobs, PairKeys::Single(ids)).1
 }
 
-/// Partition by the distinct ID so each pair has only one writer. The low
-/// bits are implicit in the slot number. Widen only when 32 bits cannot
-/// hold the remaining ID bits together with the group.
+// Sequential IDs let us send a short range to the same writer before
+// switching streams. Sampling selects a layout, never an equality rule.
+fn sequential(distinct: &Codes, jobs: &[Work]) -> bool {
+    if distinct.len < 1 << 20 || jobs.iter().any(|j| j.rows.is_some()) { return false; }
+    let mut changes = 0;
+    let mut adjacent = 0;
+    for j in jobs.iter().step_by(jobs.len().div_ceil(8).max(1)) {
+        for w in distinct.ids[j.part][j.range.clone()].windows(2).take(1024) {
+            changes += usize::from(w[0] != w[1]);
+            adjacent += usize::from(w[1] == w[0].wrapping_add(1));
+        }
+    }
+    changes >= 64 && adjacent * 3 > changes
+}
+
+/// Partition by the distinct ID so each pair has only one writer. The
+/// slot bits are implicit. Widen when the remaining ID and group bits
+/// cannot fit together in a single word.
 fn pairs<const TRACK: bool>(
     groups: usize, distinct: &Codes, jobs: &[Work], keys: PairKeys<'_>,
 ) -> (Vec<Bin>, Vec<u32>) {
@@ -313,14 +332,16 @@ fn pairs<const TRACK: bool>(
     let width = if cfg!(target_arch = "x86_64") || (TRACK && matches!(keys, PairKeys::Compound(..))) { 32_768 } else { 262_144 };
     let pages = distinct.len.div_ceil(width).max(pool::query_threads(0)).clamp(1, 256);
     let needed = (distinct.len as u64).div_ceil(1u64 << (32 - bits)) as usize;
-    if needed <= 256 {
-        packed_pairs::<u32, TRACK>(groups, distinct, jobs, keys, pages.max(needed).next_power_of_two(), |k| k as u32)
+    if needed <= 256 && bits <= 24 && sequential(distinct, jobs) {
+        packed_pairs::<u32, TRACK, 8>(groups, distinct, jobs, keys, pages.max(needed).next_power_of_two(), |k| k as u32)
+    } else if needed <= 256 {
+        packed_pairs::<u32, TRACK, 0>(groups, distinct, jobs, keys, pages.max(needed).next_power_of_two(), |k| k as u32)
     } else {
-        packed_pairs::<u64, TRACK>(groups, distinct, jobs, keys, pages.next_power_of_two(), |k| k)
+        packed_pairs::<u64, TRACK, 0>(groups, distinct, jobs, keys, pages.next_power_of_two(), |k| k)
     }
 }
 
-fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool>(
+fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool, const LOW: u32>(
     groups: usize, distinct: &Codes, jobs: &[Work], keys: PairKeys<'_>,
     slots: usize, pack: impl Fn(u64) -> T + Sync,
 ) -> (Vec<Bin>, Vec<u32>) {
@@ -333,6 +354,7 @@ fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool>(
     let shift = slots.trailing_zeros();
     let mask = slots - 1;
     let bits = groups.next_power_of_two().ilog2();
+    let low = (1u32 << LOW) - 1;
     let scattered = pool::collect_parallel(chunks, |t| {
         let total: usize = jobs[t..].iter().step_by(chunks).map(|j| j.range.len()).sum();
         let cap = total.div_ceil(slots);
@@ -341,8 +363,11 @@ fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool>(
         for j in jobs[t..].iter().step_by(chunks) {
             let d = &distinct.ids[j.part];
             let mut scatter = |group: u32, id: u32| {
-                let key = (u64::from(id >> shift) << bits) | u64::from(group);
-                parts[id as usize & mask].push(pack(key));
+                // Delete just the slot bits. Preserve the low bits so
+                // adjacent codes stay adjacent inside the selected slot.
+                let local = ((id >> shift) & !low) | (id & low);
+                let key = (u64::from(local) << bits) | u64::from(group);
+                parts[(id >> LOW) as usize & mask].push(pack(key));
             };
             if j.rows.is_none() && j.range.len() >= 1024 && let PairKeys::Single(ids) = keys {
                 let a = &ids.ids[j.part][j.range.clone()];
@@ -387,7 +412,7 @@ fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool>(
     let mask = (1u64 << bits) - 1;
     let partial = pool::collect_parallel(threads, |t| {
         let mut counts = vec![0u32; groups];
-        let mut first = vec![u32::MAX; distinct.len.div_ceil(slots)];
+        let mut first = vec![u32::MAX; distinct.len.div_ceil(slots).next_multiple_of(1 << LOW)];
         for slot in (t..slots).step_by(threads) {
             first.fill(u32::MAX);
             let mut more = FlatGroupTable::with_capacity(256);
@@ -412,6 +437,27 @@ fn packed_pairs<T: Copy + Into<u64> + Send + Sync, const TRACK: bool>(
         for (t, c) in total.iter_mut().zip(v) { *t += c; }
     }
     (bins, total)
+}
+
+#[cfg(test)]
+#[test]
+fn distinct_slot_bits_preserve_pairs_in_a_partial_final_stripe() {
+    let domain = 65_553;
+    let values = (0..domain).chain((0..domain).rev()).chain(0..4097).map(|i| i as u32).collect();
+    let ids = Codes { ids: vec![values], len: domain, empty: None, dense_domain: true };
+    let keys = (0..ids.ids[0].len()).map(|i| ((i / 13) % 179) as u32).collect();
+    let groups = Codes { ids: vec![keys], len: 179, empty: None, dense_domain: true };
+    let jobs = [Work { part: 0, rows: None, range: 0..ids.ids[0].len() }];
+    let keys = PairKeys::Single(&groups);
+    for slots in [4, 16, 128, 256] {
+        let (bins, counts) = packed_pairs::<u32, true, 0>(179, &ids, &jobs, keys, slots, |k| k as u32);
+        let (other, result) = packed_pairs::<u32, true, 8>(179, &ids, &jobs, keys, slots, |k| k as u32);
+        assert_eq!(result, counts);
+        for (a, b) in bins.iter().zip(other) {
+            assert_eq!(a.count, b.count);
+            assert!(a.first == b.first);
+        }
+    }
 }
 
 fn for_each_packed_pair(
@@ -651,14 +697,26 @@ pub(super) fn time_counts<'a>(key: &Scalar, plan: &Plan, batches: &'a [Batch], j
     if hi.abs_diff(lo) >= n.clamp(60, 65_536) as u64 { return None; }
     let len = (hi - lo + 1) as usize;
     let threads = pool::query_threads(0).min(jobs.len());
+    fn add<T: Copy + Into<i64>>(xs: &[T], job: &Work, bins: &mut [Bin], hour: bool, lo: i64) {
+        let mut visit = |offset: u32| {
+            let minute = xs[offset as usize].into().div_euclid(60);
+            let id = if hour { minute.rem_euclid(60) } else { minute - lo };
+            bins[id as usize].add(Row::new(job.part, offset));
+        };
+        if let Some(rows) = &job.rows {
+            for &i in &rows[job.range.clone()] { visit(i); }
+        } else {
+            for i in job.range.clone() { visit(i as u32); }
+        }
+    }
     let partial = pool::collect_parallel(threads, |t| {
         let mut bins = vec![Bin::default(); len];
         for j in jobs[t..].iter().step_by(threads) {
-            let times = &batches[j.part].page(*c).values;
-            for row in j.iter() {
-                let minute = times.get(row.offset()).div_euclid(60);
-                let id = if hour { minute.rem_euclid(60) } else { minute - lo };
-                bins[id as usize].add(row);
+            match &batches[j.part].page(*c).values {
+                Numbers::Byte(v) => add(&v[..], j, &mut bins, hour, lo),
+                Numbers::Short(v) => add(&v[..], j, &mut bins, hour, lo),
+                Numbers::Int(v) => add(&v[..], j, &mut bins, hour, lo),
+                Numbers::Long(v) => add(&v[..], j, &mut bins, hour, lo),
             }
         }
         bins
@@ -667,10 +725,39 @@ pub(super) fn time_counts<'a>(key: &Scalar, plan: &Plan, batches: &'a [Batch], j
     for partial in partial {
         for (b, p) in bins.iter_mut().zip(partial) { b.merge(p); }
     }
+    let step = if hour { 1 } else { 60 };
     let state: Vec<_> = plan.fields.iter().map(|f| {
-        if f == &Field::Count { Reduction::Count } else { Reduction::Key }
+        if f == &Field::Count { Reduction::Count }
+        else if f.input() == Some(key) { Reduction::Ordered(i128::from(lo) * step, step) }
+        else { Reduction::Key }
     }).collect();
     Some(finish(plan, batches, &bins, &state))
+}
+
+// Many repeated IDs share a dictionary. Use one compact lookup per
+// row when the selected ranges justify building a temporary table.
+// Check all high bits before using any narrowed value.
+fn narrow_lengths(offsets: &[i32], rows: usize) -> Option<Vec<u16>> {
+    if rows < 16_384 || offsets.len() > rows / 2 || !crate::memory::fits_scratch(offsets.len() * 2) {
+        return None;
+    }
+    let mut used = 0u32;
+    let table: Vec<_> = offsets.windows(2).map(|w| {
+        let n = (w[1] - w[0]) as u32;
+        used |= n;
+        n as u16
+    }).collect();
+    (used <= u16::MAX as u32).then_some(table)
+}
+
+#[cfg(test)]
+#[test]
+fn compact_lengths_require_complete_precision_and_sufficient_coverage() {
+    assert_eq!(narrow_lengths(&[0, 0, 65_535, 65_538], 16_384).unwrap(), [0, 65_535, 3]);
+    assert!(narrow_lengths(&[0, 99, 65_635, 65_636], 16_384).is_none());
+    assert!(narrow_lengths(&[0, i32::MAX], 16_384).is_none());
+    assert!(narrow_lengths(&[0, 0, 12], 128).is_none());
+    assert!(narrow_lengths(&vec![0; 8193], 16_384).is_none());
 }
 
 // Long runs of identical integer keys need only one counter update per
@@ -790,13 +877,11 @@ pub(super) fn run_lengths<'a>(
         let p = jobs[i].part;
         let page = batches[p].page(col);
         let off = &page.text.as_ref().unwrap().offsets[..];
+        let widths = narrow_lengths(off, ranges[i].iter().map(|(_, r)| r.len()).sum());
         fn fold<T: Copy + Into<i64>>(
-            ids: &[T], off: &[i32], skip_empty: bool, part: usize, start: usize,
+            ids: &[T], lookup: impl Fn(usize) -> i32, skip_empty: bool, part: usize, start: usize,
         ) -> (Bin, i64) {
-            let len = |v: T| {
-                let id = v.into() as usize;
-                off[id + 1] - off[id]
-            };
+            let len = |v: T| lookup(v.into() as usize);
             let mut sum = 0i64;
             let mut count = 0u32;
             for &v in ids {
@@ -809,7 +894,14 @@ pub(super) fn run_lengths<'a>(
         }
         ranges[i].iter().map(|(key, range)| {
             macro_rules! scan {
-                ($xs:expr) => { fold(&$xs[range.clone()], off, skip_empty, p, range.start) };
+                ($xs:expr) => {{
+                    let ids = &$xs[range.clone()];
+                    if let Some(w) = widths.as_deref() {
+                        fold(ids, |id| i32::from(w[id]), skip_empty, p, range.start)
+                    } else {
+                        fold(ids, |id| off[id + 1] - off[id], skip_empty, p, range.start)
+                    }
+                }};
             }
             let (bin, sum) = match &page.values {
                 Numbers::Byte(xs) => scan!(xs),
