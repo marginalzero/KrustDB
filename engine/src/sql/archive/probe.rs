@@ -130,6 +130,8 @@ impl Archive {
                 .map_err(|e| format!("integer partition filter: {e}"));
         }
         let width = words(&self.rows).unwrap();
+        let points: Vec<_> = values.iter().map(|&x| signature(x, width)).collect();
+        let possible = |page: &[u64]| page.is_empty() || points.iter().any(|&(word, mask)| page[word] & mask == mask);
         if self.probe.as_ref().is_none_or(|cached| cached.col != col) {
             let bounds = &self.statistics.as_ref().unwrap()[col].ranges;
             let overlap = |p: usize| {
@@ -144,6 +146,12 @@ impl Archive {
             use std::sync::atomic::{AtomicUsize, Ordering};
             use crate::fs::RealFs;
             let next = AtomicUsize::new(0);
+            // The caller will immediately fetch possible pages. Keep
+            // some complete inputs while they are in hand, bounding
+            // temporary ownership even when every partition survives.
+            let held = AtomicUsize::new(0);
+            let largest = self.rows.iter().copied().max().unwrap();
+            let limit = (self.capacity / 4).min(128 << 20) / (largest * 8 + largest.div_ceil(super::BLOCK_ROWS) * 16);
             let workers = pool::query_threads(0).min(self.rows.len());
             let chunks = pool::collect_parallel(workers, |_| {
                 let mut scratch = std::sync::Arc::default();
@@ -152,7 +160,7 @@ impl Archive {
                     let p = next.fetch_add(1, Ordering::Relaxed);
                     if p >= self.rows.len() { break; }
                     if !overlap(p) { continue; }
-                    let loaded;
+                    let mut loaded = None;
                     let values = match self.pages.get(&(p, col)) {
                         Some((page, _)) if page.window.is_none() => &page.values,
                         _ => {
@@ -160,22 +168,31 @@ impl Archive {
                             let rows = self.rows[p];
                             let buf = crate::encoded::long_buffer(&mut RealFs::scan(), &path, rows, &mut scratch)
                                 .map_err(|e| format!("{}: {e}", path.display()))?;
-                            loaded = match buf {
+                            loaded.insert(match buf {
                                 Some(xs) => Numbers::Long(xs),
                                 None => Page::load(&path, rows, false, false)?.values,
-                            };
-                            &loaded
+                            })
                         }
                     };
                     let mut bits = vec![0; width];
                     fill(&mut bits, values);
-                    found.push((p, bits));
+                    let keep = loaded.filter(|v| {
+                        scratch.capacity() <= v.size() + 16 && possible(&bits)
+                            && held.fetch_add(1, Ordering::Relaxed) < limit
+                    }).map(|v| Page::from_validated(v, None));
+                    found.push((p, bits, keep));
                 }
                 Ok::<_, String>(found)
             });
             let mut pages = vec![Vec::new(); self.rows.len()];
+            self.tick = self.tick.wrapping_add(1);
             for chunk in chunks {
-                for (p, bits) in chunk? { pages[p] = bits; }
+                for (p, bits, input) in chunk? {
+                    pages[p] = bits;
+                    if let Some(page) = input && !self.pages.contains_key(&(p, col)) && self.reserve(page.size()) {
+                        self.pages.insert((p, col), (std::sync::Arc::new(page), self.tick));
+                    }
+                }
             }
             let next = Cached { col, pages };
             if let Some(old) = self.probe.take() { self.used -= old.size(); }
@@ -183,10 +200,7 @@ impl Archive {
             self.probe = Some(next);
         }
         let cached = self.probe.as_ref().unwrap();
-        let points: Vec<_> = values.iter().map(|&x| signature(x, width)).collect();
-        Ok(Some(cached.pages.iter().map(|page| {
-            page.is_empty() || points.iter().any(|&(word, mask)| page[word] & mask == mask)
-        }).collect()))
+        Ok(Some(cached.pages.iter().map(|page| possible(page)).collect()))
     }
 }
 

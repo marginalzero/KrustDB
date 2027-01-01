@@ -217,6 +217,10 @@ impl Page {
         } else {
             None
         };
+        Ok(Self::from_validated(values, text))
+    }
+
+    fn from_validated(values: Numbers, text: Option<Dictionary>) -> Self {
         let mut blocks = Vec::new();
         let bounds = text.is_none().then(|| {
             fn ranges<T>(xs: &[T], blocks: &mut Vec<(i64, i64)>, limits: impl Fn(&[T]) -> (i64, i64)) -> (i64, i64) {
@@ -231,7 +235,7 @@ impl Page {
                 Numbers::Long(xs) => ranges(xs, &mut blocks, simd::minmax_i64),
             }
         });
-        Ok(Self { values, text, bounds, blocks, window: None })
+        Self { values, text, bounds, blocks, window: None }
     }
 }
 
