@@ -1761,9 +1761,9 @@ fn sparse_text_keys_read_new_rows_after_changing_the_first_filter() {
     let root = dir.path();
     let n = 70_013;
     fs::write(root.join("columns"), format!(
-        "KrustColumns1 events\n{n} {n} {n} {n}\nraw text\nsegment text\nitem long\n"
+        "KrustColumns1 events\n{n} {n} {n} {n} {n} {n}\nraw text\nsegment text\nitem long\nbucket long\n"
     )).unwrap();
-    for p in 0..4 {
+    for p in 0..6 {
         let path = root.join(p.to_string());
         fs::create_dir(&path).unwrap();
         let mut raw = Vec::new();
@@ -1781,6 +1781,7 @@ fn sparse_text_keys_read_new_rows_after_changing_the_first_filter() {
         vector(&path, "1.off", Column::Ints(vec![0, 2, 2, 4, 4, 5, 7].into()));
         vector(&path, "1.str", Column::Bytes("abéXab".as_bytes().to_vec().into()));
         vector(&path, "2", Column::Ints((0..n).collect()));
+        vector(&path, "3", Column::Bytes((0..n).map(|i| ((i + p) % 19) as u8).collect()));
     }
     let queries = [
         "SELECT segment,MIN(raw),COUNT(*) FROM events WHERE raw LIKE '%xx-alpha%' AND segment <> '' GROUP BY segment ORDER BY 3 DESC,1",
@@ -1790,13 +1791,16 @@ fn sparse_text_keys_read_new_rows_after_changing_the_first_filter() {
         "SELECT segment,COUNT(*) FROM events WHERE segment <> '' GROUP BY segment ORDER BY 1",
         "SELECT COUNT(DISTINCT segment),SUM(OCTET_LENGTH(segment)) FROM events",
         "SELECT COUNT(*) FROM events WHERE segment = ''",
+        "SELECT item,bucket,COUNT(*),SUM(item),AVG(bucket) FROM events WHERE segment <> '' GROUP BY item,bucket ORDER BY 3 DESC LIMIT 7 OFFSET 2",
+        "SELECT bucket,COUNT(*) FROM events WHERE segment <> '' GROUP BY bucket ORDER BY 1",
+        "SELECT bucket,COUNT(*) FROM events WHERE segment = '' GROUP BY bucket ORDER BY 1",
     ];
     let mut reader = Archive::open(root, 0).unwrap();
     let expected: Vec<_> = queries.iter().map(|q| reader.query(q).unwrap()).collect();
     assert!(expected[0].rows.len() > 1);
     for budget in [1 << 20, 4 << 20] {
         let mut reader = Archive::open(root, budget).unwrap();
-        for i in [0, 1, 2, 1, 0, 3, 4, 5, 6, 0, 1] {
+        for i in [0, 1, 2, 1, 0, 3, 7, 8, 7, 9, 4, 5, 6, 0, 1] {
             assert_eq!(reader.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
             assert!(reader.cached_bytes() <= budget);
         }

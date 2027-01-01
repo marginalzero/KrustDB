@@ -125,13 +125,19 @@ pub(super) fn stream_filter(
     // other cached inputs with a sequence of one-use dictionaries.
     use std::sync::atomic::{AtomicUsize, Ordering};
     store.tick = store.tick.wrapping_add(1);
-    enum Admission { Skip, Full, Tiles([u8; 3]) }
+    use super::super::tiles::SparseCodes;
+    enum Admission { Skip, Full, Tiles([u8; 3]), Sparse(SparseCodes) }
+    let directory = !store.constrained && !bytes && !lengths && !plan.keys.is_empty()
+        && matches!(test, Test::Text(s, true) if s.is_empty())
+        && store.capacity >= store.rows.iter().sum::<usize>()
+        && live.iter().all(|&p| selected[p].is_none());
     let parts = if probe.is_some() { batches.len() } else { live.len() };
     let allowance = store.capacity / parts / if sparse { 4 } else { 1 };
     let previous: Vec<_> = live.iter().map(|&p| {
         let cached = store.cached_page((p, col), false, None)
             .or_else(|| probe.and_then(|s| store.tile_input((p, col), s)));
-        (cached, Mutex::new(selected[p].take()))
+        let codes = if directory { store.sparse_codes((p, col)) } else { None };
+        (cached, Mutex::new(selected[p].take()), codes)
     }).collect();
     let read = |j: usize, buffer: &mut Arc<Vec<u8>>| {
         let p = live[j];
@@ -153,6 +159,9 @@ pub(super) fn stream_filter(
         }
         let len = batches[p].len;
         let before = previous[j].1.lock().unwrap().take();
+        if let Some(codes) = &previous[j].2 {
+            return Ok::<_, String>((p, Some(codes.nonempty()), None, Admission::Skip));
+        }
         let mut partial = false;
         let page = match &previous[j].0 {
             Some(page) => page.clone(),
@@ -171,6 +180,11 @@ pub(super) fn stream_filter(
                 Arc::new(Page::load_with_buffer(&path, len, true, false, Some((buffer, allowance)))?)
             }
         };
+        if directory && previous[j].0.is_none()
+            && let Some(codes) = SparseCodes::build(&page, len, allowance.saturating_mul(2))
+        {
+            return Ok((p, Some(codes.nonempty()), None, Admission::Sparse(codes)));
+        }
         let tiles = probe.filter(|_| previous[j].0.is_none() && !partial && !sparse && page.size() > allowance)
             .and_then(|s| super::super::tiles::collect(&page, len, s, allowance.saturating_mul(2)));
         let (page, gram) = match tiles {
@@ -235,14 +249,13 @@ pub(super) fn stream_filter(
         for &p in &*live { store.validated_parts[col][p] = true; }
     }
     for (p, rows, data, admit) in pages {
-        if let Some(page) = &data {
-            match admit {
-                Admission::Full if store.reserve(page.size()) => {
-                    store.pages.insert((p, col), (page.clone(), store.tick));
-                }
-                Admission::Tiles(gram) => store.cache_tiles((p, col), gram, page.clone()),
-                _ => {}
+        match (admit, &data) {
+            (Admission::Full, Some(page)) if store.reserve(page.size()) => {
+                store.pages.insert((p, col), (page.clone(), store.tick));
             }
+            (Admission::Tiles(gram), Some(page)) => store.cache_tiles((p, col), gram, page.clone()),
+            (Admission::Sparse(codes), _) => store.cache_sparse((p, col), codes),
+            _ => {}
         }
         selected[p] = rows;
         batches[p].pages[col] = data;

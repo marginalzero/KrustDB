@@ -40,6 +40,7 @@ pub struct Archive {
     tiles: HashMap<(usize, usize), tiles::Tiles>,
     ranges: HashMap<usize, CachedRanges>,
     tick: u64,
+    query_start: u64,
     capacity: usize,
     cache_limit: usize,
     constrained: bool,
@@ -318,13 +319,14 @@ impl Archive {
             ranges: HashMap::new(), runs: HashMap::new(), probe: None, statistics,
             tiles: HashMap::new(),
             blocks: BlockCache::new(block_budget), block_budget,
-            capacity: cache_bytes - block_budget, cache_limit: cache_bytes, constrained, memory_target, used: 0, tick: 0,
+            capacity: cache_bytes - block_budget, cache_limit: cache_bytes, constrained, memory_target, used: 0, tick: 0, query_start: 0,
         })
     }
 
     /// Execute a single read-only SQL statement on this relation.
     pub fn query(&mut self, source: &str) -> Result<SqlResult> {
         let mut plan = plan::Plan::bind(self, source)?;
+        self.query_start = self.tick;
         self.balance_cache(&plan);
         execute::query(self, &mut plan)
     }
@@ -435,9 +437,10 @@ impl Archive {
             let codes = self.codes.iter().map(|(&k, (_, t))| (*t, k)).min();
             let ranges = self.ranges.iter().map(|(&k, v)| (v.age, k)).min();
             let runs = self.runs.iter().map(|(&k, (_, t))| (*t, k)).min();
-            // Evicting a live dictionary cannot reclaim its storage.
-            // Leave room for its reuse when scanning a second column.
-            let tiles = self.tiles.iter().filter(|(_, v)| !v.in_use()).map(|(&k, v)| (v.age, k)).min();
+            // Do not let streaming a second column displace a compact
+            // input map used by this query. All entries become eligible
+            // again at the next query, before the budgets are balanced.
+            let tiles = self.tiles.iter().filter(|(_, v)| v.age <= self.query_start).map(|(&k, v)| (v.age, k)).min();
             if let Some((t, old)) = tiles && ranges.is_none_or(|(age, _)| t <= age)
                 && runs.is_none_or(|(age, _)| t <= age)
                 && page.is_none_or(|(age, _)| t <= age) && codes.is_none_or(|(age, _)| t <= age)

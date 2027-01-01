@@ -1,8 +1,8 @@
-//! Adaptive input cache for unindexed, oversized dictionaries. A tile
-//! covers one trigram and retains entire four-spelling dictionary tiles
-//! plus a code for every source row. No query, row selection, predicate
-//! result, group, or aggregate is saved. Longer positive probes containing
-//! that trigram must still search the original spellings and scan the IDs.
+//! Adaptive inputs for large dictionaries without a persistent index.
+//! A trigram identifies complete tiles of four neighboring spellings.
+//! Longer positive probes still search those bytes and scan all row IDs.
+//! Sparse code maps instead retain every physical ID and every offset.
+//! Neither representation stores the final selection or any aggregates.
 use super::{Archive, Dictionary, Numbers, Page};
 use memchr::memmem::Finder;
 use std::sync::Arc;
@@ -24,13 +24,6 @@ impl Tiles {
         match &self.data {
             Input::Tiles(_, page) => page.size(),
             Input::Sparse(codes) => codes.offsets.len() * 4 + codes.values.capacity() * 8,
-        }
-    }
-
-    pub(super) fn in_use(&self) -> bool {
-        match &self.data {
-            Input::Tiles(_, page) => Arc::strong_count(page) > 1,
-            Input::Sparse(codes) => Arc::strong_count(codes) > 1,
         }
     }
 }
@@ -68,6 +61,15 @@ impl SparseCodes {
         }
         values.shrink_to_fit();
         Some(Self { empty, offsets: dict.offsets.clone(), values })
+    }
+
+    pub(super) fn nonempty(&self) -> Vec<u32> {
+        let mut rows = Vec::with_capacity(self.values.len());
+        for &(row, id) in &self.values {
+            let i = id as usize;
+            if self.offsets[i] != self.offsets[i + 1] { rows.push(row); }
+        }
+        rows
     }
 
     pub(super) fn select(&self, rows: usize, selected: &mut Vec<u32>) -> Page {

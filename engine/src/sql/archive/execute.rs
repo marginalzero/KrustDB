@@ -708,18 +708,20 @@ fn prepare(
     }
     let n: usize = jobs.iter().map(|j| j.range.len()).sum();
     // The count-ranked pair reducer can hash both raw integers and read
-    // just the winning measures. Under memory pressure avoid constructing
-    // two extra full-column ID maps before that reduction.
-    // The maps cover the input, including rows excluded by a filter.
+    // just the winning measures. For selective scans avoid constructing
+    // two full-column ID maps when the cache cannot retain both. These
+    // maps would also have to encode every row excluded by the filter.
+    let total = store.rows.iter().sum::<usize>();
     let raw_pair = store.index.is_none()
         && matches!(&plan.keys[..], [Scalar::Number(a, _), Scalar::Number(b, _)] if a != b)
         && can_defer_measures(plan) && !plan.fields.iter().any(|f| matches!(f, Field::Distinct(_)))
-        && store.rows.iter().sum::<usize>().saturating_mul(64) > store.memory_target;
+        && (total.saturating_mul(64) > store.memory_target
+            || (n <= total / 4 && total.saturating_mul(8) > store.capacity));
     if n > 0 && !raw_pair {
         // A moderately selective scan can still group millions of rows.
         // Choose the dense path from the current query's coverage so warm
         // repeats need no unrelated query to populate their input codes.
-        let dense = n >= store.rows.iter().sum::<usize>().div_ceil(20);
+        let dense = n >= total.div_ceil(20);
         let mut encoded = Vec::new();
         for x in plan.keys.iter().chain(plan.fields.iter().filter_map(|f| {
             if let Field::Distinct(x) = f { Some(x) } else { None }
