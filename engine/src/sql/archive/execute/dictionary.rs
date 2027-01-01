@@ -29,6 +29,58 @@ fn selected_text(page: &Page, rows: &[u32]) -> Dictionary {
     Dictionary { offsets: offsets.into(), bytes: Some(bytes.into()) }
 }
 
+/// A preceding selective predicate can leave just a few rows per page.
+/// Validate the full dictionary once, preserving a compact input map
+/// for future probes. Only the current query sees the partial payload.
+pub(super) fn sparse_nonempty(
+    store: &mut Archive, plan: &Plan, batches: &mut [Batch], live: &mut Vec<usize>,
+    selected: &mut [Option<Vec<u32>>], col: usize,
+) -> Result<bool> {
+    use super::super::tiles::SparseCodes;
+    if live.is_empty() || !plan.aggregate || !plan.keys.contains(&Scalar::Text(col))
+        || plan.filters.iter().filter(|(c, _)| *c == col).count() != 1
+        || !live.iter().all(|&p| selected[p].as_ref().is_some_and(|r| r.len() <= batches[p].len / 64))
+    {
+        return Ok(false);
+    }
+    store.tick = store.tick.wrapping_add(1);
+    // Size individual maps for skew, with the total still charged to
+    // the ordinary input cache.
+    let budget = (store.capacity / batches.len()).saturating_mul(2);
+    let cached: Vec<_> = live.iter().map(|&p| (store.cached_page((p, col), false, None), store.sparse_codes((p, col)))).collect();
+    let results = pool::collect_parallel(live.len(), |i| {
+        let p = live[i];
+        let len = batches[p].len;
+        let mut rows = selected[p].as_ref().unwrap().clone();
+        if let Some(map) = &cached[i].1 {
+            let page = map.select(len, &mut rows);
+            if rows.is_empty() { return Ok::<_, String>((rows, None, None)); }
+            let ids = selected_ids(&page, &rows);
+            let projected = store.project_dictionary(p, col, &page, &ids)?;
+            return Ok((rows, Some(Arc::new(projected)), None));
+        }
+        let page = match &cached[i].0 {
+            Some(page) => page.clone(),
+            None => {
+                let path = store.root.join(p.to_string()).join(col.to_string());
+                Arc::new(Page::load(&path, len, true, false)?)
+            }
+        };
+        let input = if cached[i].0.is_none() { SparseCodes::build(&page, len, budget) } else { None };
+        rows.retain(|&i| page.length(i as usize) != 0);
+        let view = if rows.is_empty() { None } else { Some(Arc::new(page.sparse_text(len, &rows).unwrap())) };
+        Ok((rows, view, input))
+    });
+    for (&p, result) in live.iter().zip(results) {
+        let (rows, view, input) = result?;
+        if let Some(codes) = input { store.cache_sparse((p, col), codes); }
+        selected[p] = Some(rows);
+        batches[p].pages[col] = view;
+    }
+    live.retain(|&p| batches[p].pages[col].is_some());
+    Ok(true)
+}
+
 /// Bound the number of unindexed text pages held simultaneously by
 /// the executor. Fully validate each page before filtering. Group and
 /// distinct keys need complete inputs for reusable equality encoding.
@@ -40,7 +92,11 @@ pub(super) fn stream_filter(
     // page sizes, including dictionaries, govern cache admission below.
     const ESTIMATED_BYTES_PER_ROW: usize = 32;
     let width = pool::query_threads(0);
-    if live.len() <= width || !plan.aggregate || store.index.is_some()
+    let probe = match test {
+        Test::Contains(needle, false) if store.tiled_probe(needle) => Some(needle),
+        _ => None,
+    };
+    if ((live.len() <= width || !plan.aggregate) && probe.is_none()) || store.index.is_some()
         || plan.filters.iter().filter(|(c, _)| *c == col).count() != 1
     {
         return Ok(false);
@@ -50,7 +106,7 @@ pub(super) fn stream_filter(
     let estimate = live.iter().map(|&p| batches[p].len).sum::<usize>().saturating_mul(ESTIMATED_BYTES_PER_ROW);
     let sparse = matches!(test, Test::Contains(..)) && estimate > store.capacity / 2
         && live.iter().all(|&p| selected[p].as_ref().is_some_and(|v| v.len() <= batches[p].len / 1024));
-    if !sparse && estimate <= store.capacity { return Ok(false); }
+    if !sparse && estimate <= store.capacity && probe.is_none() { return Ok(false); }
     let mut inputs = Vec::new();
     for key in &plan.keys { key.inputs(&mut inputs); }
     if inputs.contains(&col) { return Ok(false); }
@@ -69,19 +125,38 @@ pub(super) fn stream_filter(
     // other cached inputs with a sequence of one-use dictionaries.
     use std::sync::atomic::{AtomicUsize, Ordering};
     store.tick = store.tick.wrapping_add(1);
-    let allowance = store.capacity / live.len() / if sparse { 4 } else { 1 };
+    enum Admission { Skip, Full, Tiles([u8; 3]) }
+    let parts = if probe.is_some() { batches.len() } else { live.len() };
+    let allowance = store.capacity / parts / if sparse { 4 } else { 1 };
     let previous: Vec<_> = live.iter().map(|&p| {
-        let cached = store.cached_page((p, col), false, None);
+        let cached = store.cached_page((p, col), false, None)
+            .or_else(|| probe.and_then(|s| store.tile_input((p, col), s)));
         (cached, Mutex::new(selected[p].take()))
     }).collect();
     let read = |j: usize, buffer: &mut Arc<Vec<u8>>| {
         let p = live[j];
+        // Overlap physical reads with validation and matching. Stay one
+        // worker wave ahead and never queue a page served by the cache.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if probe.is_some() && !sparse {
+            let step = width.min(8);
+            let queue = |i: usize| {
+                if let Some(&part) = live.get(i) && previous[i].0.is_none() {
+                    let path = store.root.join(part.to_string()).join(col.to_string());
+                    crate::fs::RealFs::advise_file(&path);
+                    crate::fs::RealFs::advise_file(&path.with_extension("off"));
+                    crate::fs::RealFs::advise_file(&path.with_extension("str"));
+                }
+            };
+            if j < step { queue(j); }
+            queue(j + step);
+        }
         let len = batches[p].len;
         let before = previous[j].1.lock().unwrap().take();
         let mut partial = false;
         let page = match &previous[j].0 {
             Some(page) => page.clone(),
-            None if sparse && store.validated_text[col] => {
+            None if sparse && (store.validated_text[col] || store.validated_parts[col].get(p) == Some(&true)) => {
                 // A previous complete read checked all offsets and UTF-8.
                 // Read the distinct requested spellings in physical order,
                 // without admitting a partial dictionary into the cache.
@@ -96,6 +171,12 @@ pub(super) fn stream_filter(
                 Arc::new(Page::load_with_buffer(&path, len, true, false, Some((buffer, allowance)))?)
             }
         };
+        let tiles = probe.filter(|_| previous[j].0.is_none() && !partial && !sparse && page.size() > allowance)
+            .and_then(|s| super::super::tiles::collect(&page, len, s, allowance.saturating_mul(2)));
+        let (page, gram) = match tiles {
+            Some((gram, input)) => (Arc::new(input), Some(gram)),
+            None => (page, None),
+        };
         let rows = match super::constant_test(&page, test) {
             Some(true) => before,
             Some(false) => Some(Vec::new()),
@@ -103,27 +184,33 @@ pub(super) fn stream_filter(
         };
         // Retain small complete dictionaries if the budget permits.
         // Recycled buffers and projected dictionaries never enter the cache.
+        if let Some(gram) = gram {
+            return Ok::<_, String>((p, rows, Some(page), Admission::Tiles(gram)));
+        }
+        if probe.is_some() && previous[j].0.is_some() {
+            return Ok((p, rows, Some(page), Admission::Skip));
+        }
         if !partial && previous[j].0.is_none() && page.size() <= allowance {
-            return Ok::<_, String>((p, rows, Some(page), true));
+            return Ok((p, rows, Some(page), Admission::Full));
         }
         if (!bytes && !lengths) || rows.as_ref().is_some_and(Vec::is_empty) {
-            return Ok((p, rows, None, false));
+            return Ok((p, rows, None, Admission::Skip));
         }
         let text = if !bytes {
             Dictionary { offsets: page.text.as_ref().unwrap().offsets.clone(), bytes: None }
         } else if store.constrained && let Some(ids) = &rows && let Some(compact) = page.sparse_text(len, ids) {
-            return Ok((p, rows, Some(Arc::new(compact)), false));
+            return Ok((p, rows, Some(Arc::new(compact)), Admission::Skip));
         } else if partial {
-            return Ok((p, rows, Some(page), false));
+            return Ok((p, rows, Some(page), Admission::Skip));
         } else if let Some(ids) = &rows && ids.len() < len / 16 {
             selected_text(&page, ids)
         } else {
-            return Ok((p, rows, Some(page), false));
+            return Ok((p, rows, Some(page), Admission::Skip));
         };
         let projected = Page {
             values: page.values.clone(), text: Some(text), bounds: None, blocks: Vec::new(), window: None,
         };
-        Ok((p, rows, Some(Arc::new(projected)), false))
+        Ok((p, rows, Some(Arc::new(projected)), Admission::Skip))
     };
     let next = AtomicUsize::new(0);
     let parts = pool::collect_parallel(width, |_| {
@@ -138,14 +225,24 @@ pub(super) fn stream_filter(
     });
     let mut pages: Vec<_> = parts.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
     pages.sort_unstable_by_key(|entry| entry.0);
-    // As in fetch_inputs, partial scans and failed reads confer no
-    // validity. A zero cache budget always requires a full validation.
+    // Only mark pages after the entire read succeeded. A later sparse
+    // scan may touch a different subset, including unvalidated pages.
+    // A zero cache budget always requires a full validation.
     if store.capacity > 0 && live.iter().copied().eq(0..batches.len()) {
         store.validated_text[col] = true;
+    } else if sparse && store.capacity > 0 && !store.validated_text[col] {
+        store.validated_parts[col].resize(batches.len(), false);
+        for &p in &*live { store.validated_parts[col][p] = true; }
     }
     for (p, rows, data, admit) in pages {
-        if admit && let Some(page) = &data && store.reserve(page.size()) {
-            store.pages.insert((p, col), (page.clone(), store.tick));
+        if let Some(page) = &data {
+            match admit {
+                Admission::Full if store.reserve(page.size()) => {
+                    store.pages.insert((p, col), (page.clone(), store.tick));
+                }
+                Admission::Tiles(gram) => store.cache_tiles((p, col), gram, page.clone()),
+                _ => {}
+            }
         }
         selected[p] = rows;
         batches[p].pages[col] = data;

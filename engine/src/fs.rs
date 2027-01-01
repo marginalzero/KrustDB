@@ -940,6 +940,17 @@ impl RealFs {
         if let Ok(file) = self.file(fd) { Self::read_ahead(file, offset, len); }
     }
 
+    /// Give the OS a bounded head start on an input already selected by
+    /// a scan. Opening and validating the real input is still mandatory.
+    #[cfg(all(feature = "sql", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn advise_file(path: &Path) {
+        if let Ok(file) = File::open(path) && let Ok(meta) = file.metadata()
+            && meta.len() >= 64 << 10
+        {
+            Self::read_ahead(&file, 0, meta.len().min(16 << 20) as usize);
+        }
+    }
+
     // Read-ahead is advisory. The real read and all its integrity checks
     // still run, even on filesystems that do not support this hint.
     #[cfg(all(feature = "sql", any(target_os = "linux", target_os = "macos")))]

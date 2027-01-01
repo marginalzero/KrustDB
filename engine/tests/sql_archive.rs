@@ -1692,6 +1692,120 @@ fn compact_dictionary_offsets_match_random_access_and_full_spelling_reads() {
 }
 
 #[test]
+fn cached_dictionary_tiles_keep_whole_spellings_and_recheck_each_literal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 32_771;
+    fs::write(root.join("columns"), format!("KrustColumns1 items\n{n} {n} {n}\nseq long\nlabel text\n")).unwrap();
+    for p in 0..3 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let mut offsets = vec![0];
+        let mut data = Vec::new();
+        for i in 0..8192 {
+            let word = match i {
+                3 => "mark-AB".to_owned(),
+                4 => "Cdef".to_owned(),
+                5 => "ABCdef".to_owned(),
+                73 => "prefixABCdefABC".to_owned(),
+                900 => "ABCabc".to_owned(),
+                901 => String::new(),
+                1537 => "prefixABCabc".to_owned(),
+                7931 => "ABCabcends".to_owned(),
+                8191 => "end-東京é".to_owned(),
+                _ => format!("{p:03}:{i:06}-ordinary-text-for-tiles"),
+            };
+            data.extend_from_slice(word.as_bytes());
+            offsets.push(data.len() as i32);
+        }
+        let ids = (0..n).map(|i| ((i * 5 + p) % 8192) as i16).collect();
+        vector(&path, "0", Column::Ints((p * n..(p + 1) * n).collect()));
+        vector(&path, "1", Column::Shorts(ids));
+        vector(&path, "1.off", Column::Ints(offsets.into()));
+        vector(&path, "1.str", Column::Bytes(data.into()));
+    }
+    let queries = [
+        "SELECT COUNT(*) FROM items WHERE label LIKE '%ABCdef%'",
+        "SELECT COUNT(*),MIN(label),MAX(label) FROM items WHERE label LIKE '%ABCabc%'",
+        "SELECT seq,label FROM items WHERE label LIKE '%fixABC%' ORDER BY seq LIMIT 9",
+        "SELECT COUNT(*) FROM items WHERE label LIKE '%ABClost%'",
+        "SELECT COUNT(*) FROM items WHERE label LIKE '%ABC%'",
+        "SELECT COUNT(*) FROM items WHERE label NOT LIKE '%ABCdef%'",
+        "SELECT label,COUNT(*) FROM items WHERE label LIKE '%ABCabc%' GROUP BY label ORDER BY label",
+        "SELECT COUNT(*) FROM items WHERE label LIKE '%ABCabc%' AND label <> 'ABCabc'",
+        "SELECT MIN(label),COUNT(*) FROM items WHERE label LIKE '%東京é%'",
+        "SELECT COUNT(*) FROM items WHERE label LIKE '%xxxxxx%'",
+        "SELECT COUNT(*) FROM items WHERE label LIKE '%ordinary%'",
+        "SELECT SUM(OCTET_LENGTH(label)) FROM items",
+        "SELECT COUNT(*) FROM items WHERE label = ''",
+        "SELECT COUNT(DISTINCT label) FROM items",
+    ];
+    let mut control = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| control.query(q).unwrap()).collect();
+    for budget in [100_000, 328_000, 2 << 20] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for i in (0..queries.len()).chain((0..queries.len()).rev()) {
+            assert_eq!(db.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(db.cached_bytes() <= budget);
+            if i == 0 && budget == 328_000 { assert!(db.cached_bytes() > 0); }
+        }
+        db.clear();
+        assert_eq!(db.cached_bytes(), 0);
+        assert_eq!(db.query(queries[1]).unwrap(), expected[1]);
+    }
+}
+
+#[test]
+fn sparse_text_keys_read_new_rows_after_changing_the_first_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 70_013;
+    fs::write(root.join("columns"), format!(
+        "KrustColumns1 events\n{n} {n} {n} {n}\nraw text\nsegment text\nitem long\n"
+    )).unwrap();
+    for p in 0..4 {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let mut raw = Vec::new();
+        let mut offsets = vec![0];
+        for i in 0..n {
+            let text = if i % 163 == 0 { "xx-alpha" } else if i % 317 == 0 { "yy-alpha" } else { "ordinary" };
+            raw.extend_from_slice(format!("page-{p} / {text} / entry-{i}").as_bytes());
+            offsets.push(raw.len() as i32);
+        }
+        vector(&path, "0", Column::Ints((0..n).collect()));
+        vector(&path, "0.off", Column::Ints(offsets.into()));
+        vector(&path, "0.str", Column::Bytes(raw.into()));
+        let names = (0..n).map(|i| if i % 11 == 0 { ((i / 11 + p) % 6) as u8 } else { 1 }).collect();
+        vector(&path, "1", Column::Bytes(names));
+        vector(&path, "1.off", Column::Ints(vec![0, 2, 2, 4, 4, 5, 7].into()));
+        vector(&path, "1.str", Column::Bytes("abéXab".as_bytes().to_vec().into()));
+        vector(&path, "2", Column::Ints((0..n).collect()));
+    }
+    let queries = [
+        "SELECT segment,MIN(raw),COUNT(*) FROM events WHERE raw LIKE '%xx-alpha%' AND segment <> '' GROUP BY segment ORDER BY 3 DESC,1",
+        "SELECT segment,COUNT(*),MAX(raw) FROM events WHERE segment <> '' AND raw LIKE '%yy-alpha%' GROUP BY segment ORDER BY 1",
+        "SELECT segment,COUNT(DISTINCT item) FROM events WHERE raw LIKE '%xx-alpha%' AND segment <> '' GROUP BY segment ORDER BY 1",
+        "SELECT segment,COUNT(*) FROM events WHERE raw LIKE '%missing%' AND segment <> '' GROUP BY segment ORDER BY 1",
+        "SELECT segment,COUNT(*) FROM events WHERE segment <> '' GROUP BY segment ORDER BY 1",
+        "SELECT COUNT(DISTINCT segment),SUM(OCTET_LENGTH(segment)) FROM events",
+        "SELECT COUNT(*) FROM events WHERE segment = ''",
+    ];
+    let mut reader = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| reader.query(q).unwrap()).collect();
+    assert!(expected[0].rows.len() > 1);
+    for budget in [1 << 20, 4 << 20] {
+        let mut reader = Archive::open(root, budget).unwrap();
+        for i in [0, 1, 2, 1, 0, 3, 4, 5, 6, 0, 1] {
+            assert_eq!(reader.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(reader.cached_bytes() <= budget);
+        }
+        reader.clear();
+        assert_eq!(reader.cached_bytes(), 0);
+    }
+}
+
+#[test]
 fn failed_index_build_does_not_publish_partial_data() {
     let dir = fixture();
     let root = dir.path();

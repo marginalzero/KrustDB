@@ -511,11 +511,15 @@ fn prepare(
     let mut filters: Vec<_> = plan.filters.iter().collect();
     let clustered = plan.aggregate && live.len() < batches.len();
     let workers = pool::query_threads(0);
+    let probe = filters.iter().any(|(_, t)| matches!(t, Test::Contains(s, false) if store.tiled_probe(s)));
+    let mut projected_keys = Vec::new();
     filters.sort_by_key(|&(c, test)| {
         match test {
             Test::Compare(BinaryOp::Eq, v) if clustered && i32::try_from(*v).is_ok()
                 && store.index.as_ref().is_some_and(|index| index.ranges[*c].iter().any(|&bounds| range_test(bounds, test) == Some(false))) => 0,
             Test::Compare(BinaryOp::Eq, v) if live.len() <= workers && i32::try_from(*v).is_err() => 1,
+            Test::Contains(s, false) if store.tiled_probe(s) => 3,
+            Test::Text(s, true) if probe && s.is_empty() => 4,
             Test::Contains(_, false) => 4,
             Test::Contains(_, true) => 5,
             _ if store.columns[*c].1 => 3,
@@ -552,6 +556,12 @@ fn prepare(
             } else if !*neg {
                 live.clear();
             }
+            continue;
+        }
+        if probe && matches!(test, Test::Text(s, true) if s.is_empty())
+            && dictionary::sparse_nonempty(store, plan, batches, &mut live, &mut selected, col)?
+        {
+            projected_keys.push(col);
             continue;
         }
         if let Test::Text(value, neg) = test && value.is_empty() && store.has_occupancy(col) {
@@ -714,7 +724,9 @@ fn prepare(
         for x in plan.keys.iter().chain(plan.fields.iter().filter_map(|f| {
             if let Field::Distinct(x) = f { Some(x) } else { None }
         })) {
-            if let Scalar::Number(c, _) | Scalar::Text(c) | Scalar::Conditional(_, c) = x && !encoded.contains(c) {
+            if let Scalar::Number(c, _) | Scalar::Text(c) | Scalar::Conditional(_, c) = x
+                && !encoded.contains(c) && !projected_keys.contains(c)
+            {
                 // A small string dictionary can be translated cheaply even
                 // when a predicate rejects most rows (e.g. empty labels).
                 let categorical = store.columns[*c].1 && batches.iter().all(|b| {

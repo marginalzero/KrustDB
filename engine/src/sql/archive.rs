@@ -12,6 +12,7 @@ mod probe;
 mod runs;
 mod simd;
 mod stats;
+mod tiles;
 
 use crate::{Column, Items, Value, encoded::BlockCache, pool, storage};
 use super::SqlResult;
@@ -26,6 +27,7 @@ pub struct Archive {
     name: String,
     columns: Vec<(String, bool)>,
     validated_text: Vec<bool>,
+    validated_parts: Vec<Vec<bool>>,
     rows: Vec<usize>,
     index: Option<index::Index>,
     statistics: Option<Vec<stats::Statistics>>,
@@ -35,6 +37,7 @@ pub struct Archive {
     codes: HashMap<usize, (Arc<codes::Codes>, u64)>,
     runs: HashMap<usize, (Arc<runs::Runs>, u64)>,
     probe: Option<probe::Cached>,
+    tiles: HashMap<(usize, usize), tiles::Tiles>,
     ranges: HashMap<usize, CachedRanges>,
     tick: u64,
     capacity: usize,
@@ -310,9 +313,10 @@ impl Archive {
         }
         let block_budget = if index.is_some() { (cache_bytes / 5).min(256 << 20) } else { 0 };
         Ok(Self {
-            validated_text: vec![false; columns.len()],
+            validated_text: vec![false; columns.len()], validated_parts: vec![Vec::new(); columns.len()],
             root: root.to_owned(), name, columns, rows, index, pages: HashMap::new(), codes: HashMap::new(),
             ranges: HashMap::new(), runs: HashMap::new(), probe: None, statistics,
+            tiles: HashMap::new(),
             blocks: BlockCache::new(block_budget), block_budget,
             capacity: cache_bytes - block_budget, cache_limit: cache_bytes, constrained, memory_target, used: 0, tick: 0,
         })
@@ -374,8 +378,14 @@ impl Archive {
             matches!(t, plan::Test::Contains(s, false) if s.len() >= 3) && grams::eligible(self, plan, *c)
         });
         let budget = if self.index.is_none() {
-            if !plan.aggregate && plan.take <= 32 {
+            let mixed = plan.filters.iter().any(|(_, t)| matches!(t, plan::Test::Contains(s, false) if self.tiled_probe(s)))
+                && plan.filters.iter().any(|(_, t)| matches!(t, plan::Test::Text(s, true) if s.is_empty()));
+            if (!plan.aggregate && plan.take <= 32)
+                || (mixed && plan.filters.iter().any(|(_, t)| matches!(t, plan::Test::Contains(_, true))))
+            {
                 (total / 4).min(256 << 20)
+            } else if mixed {
+                (total / 12).min(64 << 20)
             } else { self.prefix_budget(plan, total).unwrap_or(0) }
         } else if probe {
             total - total / 3
@@ -397,8 +407,10 @@ impl Archive {
         self.codes.clear();
         self.runs.clear();
         self.probe = None;
+        self.tiles.clear();
         self.ranges.clear();
         self.validated_text.fill(false);
+        for pages in &mut self.validated_parts { pages.clear(); }
         self.blocks = BlockCache::new(self.block_budget);
         self.used = 0;
     }
@@ -423,7 +435,15 @@ impl Archive {
             let codes = self.codes.iter().map(|(&k, (_, t))| (*t, k)).min();
             let ranges = self.ranges.iter().map(|(&k, v)| (v.age, k)).min();
             let runs = self.runs.iter().map(|(&k, (_, t))| (*t, k)).min();
-            if let Some((t, old)) = runs && ranges.is_none_or(|(age, _)| t <= age)
+            // Evicting a live dictionary cannot reclaim its storage.
+            // Leave room for its reuse when scanning a second column.
+            let tiles = self.tiles.iter().filter(|(_, v)| !v.in_use()).map(|(&k, v)| (v.age, k)).min();
+            if let Some((t, old)) = tiles && ranges.is_none_or(|(age, _)| t <= age)
+                && runs.is_none_or(|(age, _)| t <= age)
+                && page.is_none_or(|(age, _)| t <= age) && codes.is_none_or(|(age, _)| t <= age)
+            {
+                self.used -= self.tiles.remove(&old).unwrap().size();
+            } else if let Some((t, old)) = runs && ranges.is_none_or(|(age, _)| t <= age)
                 && page.is_none_or(|(age, _)| t <= age) && codes.is_none_or(|(age, _)| t <= age)
             {
                 self.used -= self.runs.remove(&old).unwrap().0.size();
@@ -433,6 +453,8 @@ impl Archive {
                 self.used -= self.pages.remove(&old).unwrap().0.size();
             } else if let Some((_, old)) = codes {
                 self.used -= self.codes.remove(&old).unwrap().0.size();
+            } else {
+                return false;
             }
         }
         self.used += bytes;
@@ -533,6 +555,12 @@ impl Archive {
             let next = AtomicUsize::new(0);
             let mut pages = pool::collect_parallel(wave.len(), |_| {
                 let i = next.fetch_add(1, Ordering::Relaxed);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if compact.is_some() && !self.constrained
+                    && let Some(((part, col), _)) = wave.get(i + pool::query_threads(0).min(8))
+                {
+                    crate::fs::RealFs::advise_file(&self.root.join(part.to_string()).join(col.to_string()));
+                }
                 let ((p, c), ref window) = wave[i];
                 let path = self.root.join(p.to_string()).join(c.to_string());
                 if let Some(frames) = &compact {
