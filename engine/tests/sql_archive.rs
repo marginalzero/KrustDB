@@ -1548,6 +1548,66 @@ fn equality_indexes_preserve_wide_numbers_and_reject_corruption() {
 }
 
 #[test]
+fn ordered_equality_frames_keep_partial_reads_empty_spellings_and_global_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let n = 110_107;
+    fs::write(root.join("columns"), format!(
+        "KrustColumns1 events\n{n} {n} {n} {n} 89\nkey_id long\nname text\npart long\n"
+    )).unwrap();
+    for (p, rows) in [n, n, n, n, 89].into_iter().enumerate() {
+        let folder = root.join(p.to_string());
+        fs::create_dir(&folder).unwrap();
+        let keys: Vec<_> = (0..rows).map(|i| {
+            let key = ((i + n * p) / 6) % 66_001;
+            (key as i64 - 30_000) * 100_000_003
+        }).collect();
+        vector(&folder, "0", Column::Longs(keys.into()));
+        let ids: Vec<u8> = (0..rows).map(|i| ((i / 41 + 7) % 80) as u8).collect();
+        vector(&folder, "1", Column::Bytes(ids.into()));
+        let mut chars = String::new();
+        let mut offsets = vec![0];
+        for i in 0..80 {
+            let value = (i + 3 * p) % 80;
+            if value != 0 { chars.push_str(&format!("entry-{value}")); }
+            offsets.push(chars.len() as i32);
+        }
+        vector(&folder, "1.off", Column::Ints(offsets.into()));
+        vector(&folder, "1.str", Column::Bytes(chars.into_bytes().into()));
+        vector(&folder, "2", Column::Bytes(vec![p as u8; rows].into()));
+    }
+    let queries = [
+        "SELECT COUNT(DISTINCT key_id),COUNT(DISTINCT name) FROM events WHERE part >= 2",
+        "SELECT name,COUNT(DISTINCT key_id) FROM events WHERE name <> '' GROUP BY name ORDER BY 2 DESC LIMIT 10",
+        "SELECT key_id,key_id+1,COUNT(*) FROM events GROUP BY key_id,key_id+1 ORDER BY 3 DESC LIMIT 17",
+        "SELECT COUNT(DISTINCT key_id),COUNT(DISTINCT name) FROM events",
+        "SELECT COUNT(*) FROM events WHERE name = ''",
+        "SELECT key_id,name,COUNT(*) FROM events WHERE part = 4 GROUP BY key_id,name",
+        "SELECT name,COUNT(*) FROM events WHERE part < 3 GROUP BY name ORDER BY 2 DESC LIMIT 7 OFFSET 4",
+    ];
+    let mut db = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| db.query(q).unwrap()).collect();
+    Archive::build_index(root).unwrap();
+    for col in [0, 1] {
+        assert!(fs::read(root.join(format!("scan/{col}"))).unwrap().starts_with(b"IDS2"));
+    }
+    for budget in [0, 10 << 20] {
+        let mut reader = Archive::open(root, budget).unwrap();
+        for (q, reference) in queries.iter().zip(&expected) {
+            assert_eq!(&reader.query(q).unwrap(), reference, "{q}");
+            assert!(reader.cached_bytes() <= budget);
+        }
+    }
+    let path = root.join("scan/0");
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let mut reader = Archive::open(root, 0).unwrap();
+    assert!(reader.query(queries[5]).is_err());
+    assert!(reader.query(queries[3]).is_err());
+}
+
+#[test]
 fn failed_index_build_does_not_publish_partial_data() {
     let dir = fixture();
     let root = dir.path();

@@ -169,13 +169,14 @@ impl Archive {
                 *entry |= OCCUPANCY;
             }
             let path = stage.join(c.to_string());
-            let size = codes.save(&path, c).map_err(|e| e.to_string())?;
+            let dense = codes.covers_domain();
+            let size = codes.save(&path, c, dense).map_err(|e| e.to_string())?;
             // Incompressible numeric IDs would nearly duplicate the source.
             if !text && size > self.rows.iter().sum::<usize>().max(4096) {
                 fs::remove_file(path).map_err(|e| e.to_string())?;
             } else {
                 *entry |= IDS;
-                if codes.covers_domain() { *entry |= DENSE_IDS; }
+                if dense { *entry |= DENSE_IDS; }
             }
         }
         entries.extend_from_slice(&ranges);
@@ -399,16 +400,29 @@ fn read_exact_at(fs: &mut RealFs, fd: crate::fs::Fd, mut offset: u64, mut dst: &
 /// Read only the verified directory header and selected frames via positional
 /// I/O. Avoids loading unneeded frames on platforms without lazy `mmap`.
 pub(super) fn read_selected_frames(path: &Path, tag: &[u8; 4], col: usize, n: usize, wanted: &[usize]) -> io::Result<(u32, u32, Vec<Vec<u8>>)> {
+    let selected = select_frames(path, &[tag], col, n, wanted)?;
+    Ok((selected.a, selected.b, selected.frames))
+}
+
+struct Selected {
+    tag: [u8; 4],
+    a: u32,
+    b: u32,
+    frames: Vec<Vec<u8>>,
+}
+
+fn select_frames(path: &Path, tags: &[&[u8; 4]], col: usize, n: usize, wanted: &[usize]) -> io::Result<Selected> {
     let size = 16 + 4 * n;
     let mut fs = RealFs::new();
     let fd = fs.open(path, OpenMode::Read)?;
-    let result = (|| -> io::Result<(u32, u32, Vec<Vec<u8>>)> {
+    let result = (|| -> io::Result<Selected> {
         let total_len = fs.file_len(fd)?;
         let header_end = (size + 32) as u64;
         if total_len < header_end { return Err(invalid()); }
         let mut header = vec![0u8; size + 32];
         read_exact_at(&mut fs, fd, 0, &mut header)?;
-        if &header[..4] != tag || Sha256::digest(&header[..size]).as_slice() != &header[size..size + 32] {
+        let tag = header.first_chunk::<4>().unwrap();
+        if !tags.contains(&tag) || Sha256::digest(&header[..size]).as_slice() != &header[size..size + 32] {
             return Err(invalid());
         }
         let word = |start| u32::from_le_bytes(header[start..start + 4].try_into().unwrap());
@@ -435,7 +449,7 @@ pub(super) fn read_selected_frames(path: &Path, tag: &[u8; 4], col: usize, n: us
             read_exact_at(&mut fs, fd, start, &mut buf)?;
             out.push(buf);
         }
-        Ok((word(8), word(12), out))
+        Ok(Selected { tag: *tag, a: word(8), b: word(12), frames: out })
     })();
     let close = fs.close(fd);
     let out = result?;
@@ -444,7 +458,10 @@ pub(super) fn read_selected_frames(path: &Path, tag: &[u8; 4], col: usize, n: us
 }
 
 impl Codes {
-    fn save(&self, path: &Path, col: usize) -> io::Result<usize> {
+    fn save(&self, path: &Path, col: usize, dense: bool) -> io::Result<usize> {
+        if dense && let Some(size) = super::ordinal::save(self, path, col)? {
+            return Ok(size);
+        }
         let data = pool::collect_parallel(self.ids.len(), |i| {
             let raw: Vec<u8> = self.ids[i].iter().flat_map(|v| v.to_le_bytes()).collect();
             compress(&raw)
@@ -453,7 +470,8 @@ impl Codes {
     }
 
     fn read(path: &Path, col: usize, rows: &[usize], needed: &[bool], dense_domain: bool) -> io::Result<Self> {
-        let decode_frame = |frame: &[u8], count: usize, len: usize| -> io::Result<Vec<u32>> {
+        let decode_frame = |frame: &[u8], count: usize, len: usize, ordinal: bool| -> io::Result<Vec<u32>> {
+            if ordinal { return super::ordinal::read(frame, count, len); }
             let mut ids = vec![0u32; count];
             let n = std::mem::size_of_val(ids.as_slice());
             // SAFETY: a u32 has no padding, every bit pattern is valid, and
@@ -469,14 +487,16 @@ impl Codes {
         };
         if !needed.iter().all(|&v| v) {
             let wanted: Vec<usize> = needed.iter().enumerate().filter_map(|(i, &k)| k.then_some(i)).collect();
-            let (len, code, raw_frames) = read_selected_frames(path, b"IDS1", col, rows.len(), &wanted)?;
+            let Selected { tag, a: len, b: code, frames: raw_frames } =
+                select_frames(path, &[b"IDS1", super::ordinal::VERSION], col, rows.len(), &wanted)?;
+            let ordinal = &tag == super::ordinal::VERSION;
             let len = len as usize;
             let empty = (code != u32::MAX).then_some(code);
             if len == 0 || len > rows.iter().sum() || empty.is_some_and(|id| id as usize >= len) {
                 return Err(invalid());
             }
             let decoded = pool::collect_parallel(wanted.len(), |idx| {
-                decode_frame(&raw_frames[idx], rows[wanted[idx]], len)
+                decode_frame(&raw_frames[idx], rows[wanted[idx]], len, ordinal)
             }).into_iter().collect::<io::Result<Vec<_>>>()?;
             let mut ids = vec![Vec::new(); rows.len()];
             for (part, data) in wanted.into_iter().zip(decoded) { ids[part] = data; }
@@ -484,14 +504,16 @@ impl Codes {
         }
         let mut fs = RealFs::scan();
         let file = fs.map(path)?;
-        let (len, code, frames) = frames(file.bytes(), b"IDS1", col, rows.len())?;
+        let ordinal = file.bytes().starts_with(super::ordinal::VERSION);
+        let tag = if ordinal { super::ordinal::VERSION } else { b"IDS1" };
+        let (len, code, frames) = frames(file.bytes(), tag, col, rows.len())?;
         let len = len as usize;
         let empty = (code != u32::MAX).then_some(code);
         if len == 0 || len > rows.iter().sum() || empty.is_some_and(|id| id as usize >= len) {
             return Err(invalid());
         }
         let ids = pool::collect_parallel(rows.len(), |i| {
-            decode_frame(frames[i], rows[i], len)
+            decode_frame(frames[i], rows[i], len, ordinal)
         }).into_iter().collect::<io::Result<Vec<_>>>()?;
         Ok(Self { ids, len, empty, dense_domain })
     }
