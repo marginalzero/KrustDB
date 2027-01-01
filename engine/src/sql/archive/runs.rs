@@ -1,7 +1,7 @@
 //! Optional lossless input for integer columns with long runs. The last
 //! row of each run is exclusive. Runs never cross a source partition.
 use super::{Archive, Batch, Numbers, Result, index::{self, compress, frames, invalid, write_frames}};
-use crate::pool;
+use crate::{encoded::BlockKey, fs::{FileSystem, RealFs}, pool};
 use std::{fs, io, path::Path, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -90,23 +90,82 @@ pub(super) fn build(dest: &Path, col: usize, batches: &[Batch]) -> io::Result<u8
     let count = parts.iter().map(Vec::len).sum::<usize>() / 8;
     let compact = count >= 8192 && batches.iter().all(|b| {
         let (lo, hi) = b.page(col).bounds.unwrap();
-        lo >= 0 && hi <= 255 && b.len < 1 << 24
+        lo >= 0 && hi <= 255 && b.len < 1 << 23
     });
-    let (tag, frames) = if compact {
+    let mut flag = if count <= rows / 512 { index::RUNS | index::CLUSTERED } else { index::RUNS };
+    let (tag, frames) = if compact && let Some(common) = common_byte(&parts, rows, count) {
+        let result = pool::collect_parallel(parts.len(), |p| split_sparse(&parts[p], common));
+        let (mut data, positions): (Vec<_>, Vec<_>) = result.into_iter().collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
+        data.extend(positions);
+        flag |= index::EXCEPTIONS;
+        (b"RUN3", data)
+    } else if compact {
         let frames = pool::collect_parallel(parts.len(), |i| compress(&byte_runs(&parts[i])));
         (b"RUN2", frames.into_iter().collect::<io::Result<Vec<_>>>()?)
     } else {
         (b"RUN1", vec![compress(&parts.concat())?])
     };
-    let flag = if count <= rows / 512 { index::RUNS | index::CLUSTERED } else { index::RUNS };
     write_frames(&dest.join(format!("{col}.runs")), tag, col, rows as u32, count as u32, frames)?;
     Ok(flag)
+}
+
+// Use a sparse byte column only when its explicit values will take
+// less space than one byte per run. The histogram is not persisted.
+fn common_byte(parts: &[Vec<u8>], rows: usize, runs: usize) -> Option<u8> {
+    let mut weights = [0usize; 256];
+    for part in parts {
+        let mut prev = 0;
+        for rec in part.as_chunks::<8>().0 {
+            let end = u32::from_le_bytes(rec[..4].try_into().unwrap());
+            weights[rec[4] as usize] += (end - prev) as usize;
+            prev = end;
+        }
+    }
+    let (value, &weight) = weights.iter().enumerate().max_by_key(|(_, n)| *n)?;
+    (rows - weight + 2 * parts.len() < runs).then_some(value as u8)
+}
+
+// Keep the first occurrence of the common byte and every other value
+// in physical order. This preserves the order of first occurrences for
+// grouped counts without reading any run positions. The header names
+// the common byte. The high length bit marks runs of that byte.
+fn split_sparse(part: &[u8], common: u8) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let n = part.len() / 8;
+    let mut lengths = byte_runs(part);
+    let mut values = vec![common];
+    let mut seen = false;
+    for i in 0..n {
+        let value = lengths[3 * n + i];
+        if value == common {
+            if !seen { values.push(common); seen = true; }
+            lengths[2 * n + i] |= 128;
+        } else {
+            let len = u32::from_le_bytes([lengths[i], lengths[n + i], lengths[2 * n + i], 0]);
+            values.resize(values.len() + len as usize, value);
+        }
+    }
+    Ok((compress(&values)?, compress(&lengths[..3 * n])?))
+}
+
+fn sparse_values(frame: &[u8], rows: usize, (lo, hi): (i64, i64)) -> io::Result<Vec<u8>> {
+    let data = zstd::bulk::decompress(frame, rows + 1)?;
+    let (&common, values) = data.split_first().ok_or_else(invalid)?;
+    if values.is_empty() { return Err(invalid()); }
+    let (min, max) = super::simd::minmax_u8(values);
+    let marker = memchr::memchr(common, values);
+    if i64::from(min) < lo || i64::from(max) > hi
+        || (values.len() < rows && marker.is_none())
+        || marker.is_some_and(|i| memchr::memchr(common, &values[i + 1..]).is_some())
+    {
+        return Err(invalid());
+    }
+    Ok(data)
 }
 
 impl Runs {
     fn read(path: &Path, col: usize, rows: &[usize], ranges: &[(i64, i64)]) -> io::Result<Self> {
         let file = fs::read(path)?;
-        if file.starts_with(b"RUN2") {
+        if file.starts_with(b"RUN2") || file.starts_with(b"RUN3") {
             return Self::read_byte_runs(&file, col, rows, ranges);
         }
         let (total, n, parts) = frames(&file, b"RUN1", col, 1)?;
@@ -140,7 +199,10 @@ impl Runs {
     // A frame per partition lets workers decode directly into disjoint
     // slices. Bound every slice by the remaining validated record count.
     fn read_byte_runs(file: &[u8], col: usize, rows: &[usize], ranges: &[(i64, i64)]) -> io::Result<Self> {
-        let (total, n, parts) = frames(file, b"RUN2", col, rows.len())?;
+        let sparse = file.starts_with(b"RUN3");
+        let (tag, width, extra) = if sparse { (b"RUN3", 3, rows.len()) } else { (b"RUN2", 4, 0) };
+        let (total, n, all) = frames(file, tag, col, rows.len() + extra)?;
+        let (values, parts) = all.split_at(extra);
         if total as usize != rows.iter().sum::<usize>() || n < rows.len() as u32 || n > total / 32 {
             return Err(invalid());
         }
@@ -148,11 +210,11 @@ impl Runs {
         let mut data = vec![Run { end: 0, value: 0 }; n as usize];
         let mut tail = data.as_mut_slice();
         let mut slices = Vec::with_capacity(rows.len());
-        for (&len, frame) in rows.iter().zip(&parts) {
+        for (&len, frame) in rows.iter().zip(parts) {
             let size = zstd::zstd_safe::get_frame_content_size(frame).ok().flatten().ok_or_else(invalid)?;
-            if size == 0 || size % 4 != 0 || size / 4 > len as u64 { return Err(invalid()); }
+            if size == 0 || size % width != 0 || size / width > len as u64 { return Err(invalid()); }
             offsets.push(n as usize - tail.len());
-            let (dst, rest) = tail.split_at_mut_checked((size / 4) as usize).ok_or_else(invalid)?;
+            let (dst, rest) = tail.split_at_mut_checked((size / width) as usize).ok_or_else(invalid)?;
             slices.push(std::sync::Mutex::new(dst));
             tail = rest;
         }
@@ -161,20 +223,41 @@ impl Runs {
         let decoded = pool::collect_parallel(parts.len(), |p| {
             let mut dst = slices[p].lock().unwrap();
             let len = dst.len();
-            let raw = zstd::bulk::decompress(parts[p], len * 4)?;
-            if raw.len() != len * 4 { return Err(invalid()); }
+            let size = len * width as usize;
+            let raw = zstd::bulk::decompress(parts[p], size)?;
+            if raw.len() != size { return Err(invalid()); }
             let (lo, hi) = ranges[p];
+            let data = if sparse { sparse_values(values[p], rows[p], ranges[p])? } else { Vec::new() };
+            let mut next = usize::from(sparse);
+            let mut seen = false;
             let mut end = 0;
             for (i, run) in dst.iter_mut().enumerate() {
-                let length = u32::from_le_bytes([raw[i], raw[len + i], raw[2 * len + i], 0]);
-                let value = i32::from(raw[3 * len + i]);
+                let high = raw[2 * len + i];
+                let length = u32::from_le_bytes([raw[i], raw[len + i], high & 127, 0]);
+                if length == 0 || (!sparse && high >= 128) { return Err(invalid()); }
+                let value = if !sparse {
+                    raw[3 * len + i]
+                } else if high >= 128 {
+                    if !seen {
+                        if data.get(next) != Some(&data[0]) { return Err(invalid()); }
+                        seen = true;
+                        next += 1;
+                    }
+                    data[0]
+                } else {
+                    let span = data.get(next..next + length as usize).ok_or_else(invalid)?;
+                    if span[0] == data[0] || !span.iter().all(|&v| v == span[0]) { return Err(invalid()); }
+                    next += span.len();
+                    span[0]
+                };
+                let value = i32::from(value);
                 end += length;
-                if length == 0 || end as usize > rows[p] || !(lo..=hi).contains(&i64::from(value)) {
+                if end as usize > rows[p] || !(lo..=hi).contains(&i64::from(value)) {
                     return Err(invalid());
                 }
                 *run = Run { end, value };
             }
-            if end as usize != rows[p] { return Err(invalid()); }
+            if end as usize != rows[p] || next != data.len() { return Err(invalid()); }
             Ok(())
         });
         decoded.into_iter().collect::<io::Result<()>>()?;
@@ -205,6 +288,34 @@ impl Runs {
 }
 
 impl Archive {
+    pub(super) fn map_exceptions<T: Send>(
+        &self, col: usize, parts: &[usize], reduce: impl Fn(usize, u8, &[u8], usize) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        let path = self.root.join("scan").join(format!("{col}.runs"));
+        let mut fs = RealFs::scan();
+        let file = fs.map(&path).map_err(|e| e.to_string())?;
+        let (total, runs, data) = frames(file.bytes(), b"RUN3", col, self.rows.len() * 2).map_err(|e| e.to_string())?;
+        if total as usize != self.rows.iter().sum::<usize>() || (runs as usize) < self.rows.len() || runs > total / 32 {
+            return Err(invalid().to_string());
+        }
+        let ranges = &self.index.as_ref().unwrap().ranges[col];
+        // A small number of pages may contain most of the exceptions.
+        // Claim the largest frames first. The reductions preserve the
+        // source partition explicitly and never depend on task order.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut order = parts.to_vec();
+        order.sort_unstable_by_key(|&p| std::cmp::Reverse(data[p].len()));
+        let next = AtomicUsize::new(0);
+        let hits = pool::collect_parallel(order.len(), |_| {
+            let p = order[next.fetch_add(1, Ordering::Relaxed)];
+            let key = BlockKey { path: path.clone(), version: 0, block: p };
+            let (page, _) = self.blocks.get_or_decode(key, || sparse_values(data[p], self.rows[p], ranges[p]))?;
+            let exceptions = &page[1..];
+            Ok::<_, io::Error>(reduce(p, page[0], exceptions, self.rows[p] - exceptions.len()))
+        });
+        hits.into_iter().collect::<io::Result<_>>().map_err(|e| e.to_string())
+    }
+
     pub(super) fn read_runs(&mut self, col: usize) -> Result<Arc<Runs>> {
         self.tick = self.tick.wrapping_add(1);
         if let Some((runs, age)) = self.runs.get_mut(&col) {
@@ -222,6 +333,34 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_frames_keep_first_occurrences_and_reject_inconsistent_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |file: &str, stream: &[u8], lengths: &[u8]| {
+            let path = dir.path().join(file);
+            let parts = vec![compress(stream).unwrap(), compress(lengths).unwrap()];
+            write_frames(&path, b"RUN3", 0, 200, 4, parts).unwrap();
+            Runs::read(&path, 0, &[200], &[(1, 4)])
+        };
+        let lengths = [2, 65, 1, 132, 0, 0, 0, 0, 0, 128, 0, 128];
+        let stream = [3, 4, 4, 3, 1];
+        let valid = read("valid", &stream, &lengths).unwrap();
+        let runs: Vec<_> = valid.part(0).iter().map(|r| (r.end, r.value)).collect();
+        assert_eq!(runs, [(2, 4), (67, 3), (68, 1), (200, 3)]);
+        assert!(read("no-marker", &[3, 4, 4, 1], &lengths).is_err());
+        assert!(read("two-markers", &[3, 4, 4, 3, 1, 3], &lengths).is_err());
+        assert!(read("misplaced", &[3, 4, 4, 1, 3], &lengths).is_err());
+        assert!(read("inconsistent", &[3, 4, 1, 3, 1], &lengths).is_err());
+        assert!(read("extra", &[3, 4, 4, 3, 1, 1], &lengths).is_err());
+        assert!(read("range", &[3, 4, 4, 3, 5], &lengths).is_err());
+        let mut broken = lengths;
+        broken[9] = 0;
+        assert!(read("missing-run", &stream, &broken).is_err());
+        let mut broken = lengths;
+        broken[1] -= 1;
+        assert!(read("short", &stream, &broken).is_err());
+    }
 
     #[test]
     fn compact_run_frames_reject_bad_lengths_values_and_surplus_records() {

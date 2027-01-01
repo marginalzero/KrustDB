@@ -1571,7 +1571,12 @@ fn count_only(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
     let use_runs = scan.len() * 2 >= batches.len()
         && store.index.as_ref().is_some_and(|i| i.columns[*c] & super::index::RUNS != 0);
     if !use_runs { store.fetch(batches, &[*c], &scan)?; }
-    let matched: usize = if use_runs {
+    let matched: usize = if use_runs && store.index.as_ref().unwrap().columns[*c] & super::index::EXCEPTIONS != 0 {
+        store.map_exceptions(*c, &scan, |_, common, values, implicit| {
+            let hits = simd::count_cmp_u8(values, *op, *v);
+            if compare(*op, i64::from(common), *v) { hits + implicit } else { hits }
+        })?.into_iter().sum()
+    } else if use_runs {
         let runs = store.read_runs(*c)?;
         let chunks = runs.chunks(&scan);
         pool::collect_parallel(chunks.len(), |i| {

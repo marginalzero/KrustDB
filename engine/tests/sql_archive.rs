@@ -1806,6 +1806,70 @@ fn partition_filters_recheck_wide_keys_and_preserve_later_prefix_matches() {
 }
 
 #[test]
+fn sparse_byte_counts_use_values_and_rebuild_group_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("columns"), "KrustColumns1 events\n400013 400013 17\nkind long\n").unwrap();
+    for (p, n) in [400_013, 400_013, 17].into_iter().enumerate() {
+        let path = root.join(p.to_string());
+        fs::create_dir(&path).unwrap();
+        let mut values = vec![173u8; n];
+        if p == 2 {
+            values.fill(4);
+        } else {
+            for i in (0..n).step_by(80) {
+                if !(30_000..110_000).contains(&i) { values[i] = [0, 1, 207, 255][(i / 80 + p) % 4]; }
+            }
+            values[700..706].fill(111);
+            // Exercise both a large alphabet and a single dominant
+            // value. Equal counts still order by the first source row.
+            if p == 0 {
+                for (i, v) in (60u8..110).rev().enumerate() {
+                    values[2001 + 2 * i] = v;
+                }
+            }
+        }
+        vector(&path, "0", Column::Bytes(values.into()));
+    }
+    let queries = [
+        "SELECT COUNT(*) FROM events WHERE kind <> 173",
+        "SELECT COUNT(*) FROM events WHERE kind = 173",
+        "SELECT COUNT(*) FROM events WHERE kind = 1",
+        "SELECT COUNT(*) FROM events WHERE kind <> 111",
+        "SELECT COUNT(*) FROM events WHERE kind > 0",
+        "SELECT COUNT(*) FROM events WHERE kind >= 208 HAVING COUNT(*) > 0",
+        "SELECT COUNT(*) FROM events WHERE kind <= 110",
+        "SELECT COUNT(*) FROM events WHERE kind < 255",
+        "SELECT kind,COUNT(*) FROM events WHERE kind <> 173 GROUP BY kind ORDER BY COUNT(*) DESC",
+        "SELECT kind,COUNT(*) FROM events WHERE kind >= 1 GROUP BY kind ORDER BY 1 LIMIT 3 OFFSET 1",
+        "SELECT kind,COUNT(*) FROM events WHERE kind > 0 GROUP BY kind",
+        "SELECT kind,COUNT(*) FROM events WHERE kind <= 255 GROUP BY kind HAVING COUNT(*) > 7 ORDER BY COUNT(*) ASC LIMIT 3",
+        "SELECT kind,COUNT(*) FROM events WHERE kind < 120 GROUP BY kind ORDER BY COUNT(*) LIMIT 13 OFFSET 7",
+    ];
+    let mut reader = Archive::open(root, 0).unwrap();
+    let expected: Vec<_> = queries.iter().map(|q| reader.query(q).unwrap()).collect();
+    Archive::build_index(root).unwrap();
+    let index = root.join("scan/0.runs");
+    let raw = fs::read(&index).unwrap();
+    assert!(raw.starts_with(b"RUN3"));
+    for budget in [0, 1024, 4 << 20] {
+        let mut db = Archive::open(root, budget).unwrap();
+        for i in (0..queries.len()).chain((0..queries.len()).rev()) {
+            assert_eq!(db.query(queries[i]).unwrap(), expected[i], "{}", queries[i]);
+            assert!(db.cached_bytes() <= budget);
+        }
+        db.clear();
+        assert_eq!(db.cached_bytes(), 0);
+    }
+    let mut broken = raw.clone();
+    let size = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+    broken[16 + 6 * 4 + 32 + size - 1] ^= 1;
+    fs::write(&index, broken).unwrap();
+    assert!(Archive::open(root, 0).unwrap().query(queries[0]).is_err());
+    assert!(Archive::open(root, 0).unwrap().query(queries[8]).is_err());
+}
+
+#[test]
 fn sparse_integer_runs_preserve_row_order_ranges_and_filter_intersections() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

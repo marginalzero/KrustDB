@@ -12,6 +12,9 @@ pub(super) const IDS: u8 = 1;
 pub(super) const GRAMS: u8 = 2;
 pub(super) const BLOCKS: u8 = 4;
 pub(super) const SORTED_TEXT: u8 = 8;
+// The integer encoding can separate sparse exceptions from their
+// positions. Text columns use this bit for ordered dictionaries.
+pub(super) const EXCEPTIONS: u8 = SORTED_TEXT;
 pub(super) const RUNS: u8 = 16;
 // This flag applies to text. Numeric columns use the bit for runs.
 pub(super) const OCCUPANCY: u8 = RUNS;

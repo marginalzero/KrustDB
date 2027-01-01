@@ -62,6 +62,40 @@ enum Reduction<'a> {
     Distinct(&'a Codes, FlatGroupTable<u64>, Vec<u32>),
 }
 
+fn byte_bins(part: usize, values: &[u8]) -> Vec<Bin> {
+    let mut stripes = [[0u32; 256]; 4];
+    for (i, &value) in values.iter().enumerate() {
+        stripes[i & 3][value as usize] += 1;
+    }
+    let mut bins = vec![Bin::default(); 256];
+    let mut distinct = 0;
+    for (id, bin) in bins.iter_mut().enumerate() {
+        let total = stripes[0][id] + stripes[1][id] + stripes[2][id] + stripes[3][id];
+        bin.count = total;
+        distinct += usize::from(total != 0);
+    }
+    // For a small alphabet the first few bytes usually establish most
+    // ties. Bound repeated searches by switching to a linear scan.
+    if distinct <= 32 {
+        for (id, bin) in bins.iter_mut().enumerate() {
+            if bin.count == 0 { continue; }
+            let i = memchr::memchr(id as u8, values).unwrap();
+            bin.first = Row::new(part, i as u32);
+        }
+    } else {
+        let mut seen = [false; 256];
+        for (i, &v) in values.iter().enumerate() {
+            let id = v as usize;
+            if seen[id] { continue; }
+            seen[id] = true;
+            bins[id].first = Row::new(part, i as u32);
+            distinct -= 1;
+            if distinct == 0 { break; }
+        }
+    }
+    bins
+}
+
 /// For a filter and grouping over the same byte column, consume each
 /// vector of matching offsets immediately. No full selection or global
 /// equality codes are needed. Keep the first input row for tied counts.
@@ -84,20 +118,30 @@ pub(super) fn filtered_counts<'a>(
         && store.index.as_ref().is_some_and(|i| i.columns[*col] & super::super::index::RUNS != 0)
         && plan.fields.iter().all(|f| matches!(f, Field::Count) || matches!(f, Field::Key(Scalar::Number(c, 0)) if c == col))
     {
-        let runs = store.read_runs(*col)?;
-        let chunks = runs.chunks(&live);
-        let counts = pool::collect_parallel(chunks.len(), |i| {
-            let (part, mut start, data) = chunks[i];
-            let mut bins = vec![Bin::default(); 256];
-            // Values were checked against this partition's byte bounds.
-            for run in data {
-                let bin = &mut bins[run.value as usize];
-                if bin.count == 0 { bin.first = Row::new(part, start); }
-                bin.count += run.end - start;
-                start = run.end;
-            }
-            bins
-        });
+        let counts = if store.index.as_ref().unwrap().columns[*col] & super::super::index::EXCEPTIONS != 0 {
+            store.map_exceptions(*col, &live, |part, common, values, implicit| {
+                // The byte key comes from the bin itself. These offsets
+                // are only tie breakers, never used to fetch a row.
+                let mut bins = byte_bins(part, values);
+                bins[common as usize].count += implicit as u32;
+                bins
+            })?
+        } else {
+            let runs = store.read_runs(*col)?;
+            let chunks = runs.chunks(&live);
+            pool::collect_parallel(chunks.len(), |i| {
+                let (part, mut start, data) = chunks[i];
+                let mut bins = vec![Bin::default(); 256];
+                // Values were checked against this partition's byte bounds.
+                for run in data {
+                    let bin = &mut bins[run.value as usize];
+                    if bin.count == 0 { bin.first = Row::new(part, start); }
+                    bin.count += run.end - start;
+                    start = run.end;
+                }
+                bins
+            })
+        };
         let mut bins = vec![Bin::default(); 256];
         for partial in counts {
             for (b, p) in bins.iter_mut().zip(partial) { b.merge(p); }
