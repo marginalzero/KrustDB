@@ -53,7 +53,7 @@ For clustered integer columns that fit in a signed 32-bit value, the index build
 
 The substring index marks the first and last blocks of any dictionary value that spans multiple blocks. A missing trigram at either end rules out the value before the reader fetches further blocks. Positive candidates still require a comparison with the original bytes. Older indexes retain their original first-block checks.
 
-An equality index records whether every ID in its domain actually occurs. An unfiltered distinct count can use the domain size after validating the complete ID stream. Partial reads, filters, unused dictionary entries and gaps in an integer range still require counting the IDs that occur. Older indexes use the existing scan.
+An equality index records during import whether every ID in its domain actually occurs. An unfiltered distinct count can use that domain size after validating the complete indexed ID stream. When the reader builds equality codes at query time, it counts the IDs on every execution, including cache hits. Partial reads, filters, unused dictionary entries and gaps in an integer range also require counting the IDs that occur. Older indexes use the existing scan.
 
 When grouping string lengths by a clustered integer key, the reader can add up run lengths across partitions before opening the strings. A group that is too small to meet a minimum count in `HAVING` cannot qualify after empty values are removed. The reader checks the final count again after filtering.
 

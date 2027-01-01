@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "krustdb-capi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
  "krustdb-engine",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "krustdb-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "base64",

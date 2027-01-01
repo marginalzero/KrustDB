@@ -4,7 +4,7 @@
   <img id="krustdb-readme-icon" src="documentation/assets/krustdb-icon.png" alt="KrustDB" width="192" />
 </p>
 
-**Version:** `v0.1.0` (managed with [ssmver](https://github.com/hjoncour/ssmver) · [Versioning](documentation/versioning.md) · [Changelog](CHANGELOG.md))
+**Version:** `v0.1.1` (managed with [ssmver](https://github.com/hjoncour/ssmver) · [Versioning](documentation/versioning.md) · [Changelog](CHANGELOG.md))
 
 KrustDB is a Rust column-store engine implementing q, k, qSQL, durable logging, historical databases, q IPC, a C library (`libkrustdb`), and optional native SQL. Runtime variables (`.z.K`/`.z.k`, `.Q.k`/`.Q.K`) report the kdb+ 4.1 compatibility target; package releases follow SemVer via [`ssmver.toml`](ssmver.toml) (`krustdb --version`).
 

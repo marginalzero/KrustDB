@@ -5,7 +5,7 @@ mod limited;
 mod rank;
 mod ordered;
 
-use super::{Archive, Batch, BLOCK_ROWS, Numbers, Page, Result, codes::Codes, plan::{Field, Plan, Scalar, Test}, simd};
+use super::{Archive, Batch, BLOCK_ROWS, Numbers, Page, Result, codes::{Codes, DomainCoverage}, plan::{Field, Plan, Scalar, Test}, simd};
 use crate::{
     fast_hash::{FastHashSet, FastHasher, FlatGroupTable, mix64},
     ops::text::url_host_bytes as host,
@@ -916,11 +916,10 @@ fn aggregate(store: &Archive, plan: &Plan, batches: &[Batch], jobs: &[Work]) -> 
                 }
             }
             Field::Distinct(x) => {
-                // With every source row present, a dense dictionary's
-                // full domain is exactly the set of distinct inputs.
-                // Filtered or partial domains still require a reduction.
+                // Only a complete, load-time index can answer from its
+                // domain size. Recount runtime IDs even on a cache hit.
                 let count = if plan.filters.is_empty() && let Some(ids) = codes(x, batches)
-                    && ids.dense_domain && n == store.rows.iter().sum::<usize>()
+                    && ids.coverage == DomainCoverage::DenseFromIndex && n == store.rows.iter().sum::<usize>()
                 {
                     ids.len as i64
                 } else {
@@ -1769,6 +1768,36 @@ pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_distinct_scans_runtime_codes_but_can_use_a_complete_dense_index() {
+        use super::{Archive, SqlValue::BigInt, dense::DISTINCT_SCANS};
+        use crate::{Column, Value, storage};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("columns"), "KrustColumns1 events\n40000 40000\nvisitor long\n").unwrap();
+        for part in 0..2 {
+            let path = root.join(part.to_string());
+            fs::create_dir(&path).unwrap();
+            // Wide, repeated values force canonicalization with a dense
+            // domain. Only the index built during load can certify a count.
+            let values = (0..40_000).map(|i| i64::from(i % 400 + part * 100) * 1_000_000).collect();
+            fs::write(path.join("0"), storage::encode(&Value::Vector(Column::Longs(values))).unwrap()).unwrap();
+        }
+        let sql = "SELECT COUNT(DISTINCT visitor) FROM events";
+        for indexed in [false, true] {
+            if indexed { Archive::build_index(root).unwrap(); }
+            let mut db = Archive::open(root, 400_000).unwrap();
+            DISTINCT_SCANS.set(0);
+            for pass in 1..=3 {
+                assert_eq!(db.query(sql).unwrap().rows, vec![vec![BigInt(500)]]);
+                assert!(db.codes.contains_key(&0));
+                assert_eq!(DISTINCT_SCANS.get(), if indexed { 0 } else { pass });
+            }
+        }
+    }
+
     #[test]
     fn byte_counts_merge_ambiguous_blocks_and_clip_both_ends() {
         use super::{BinaryOp, Numbers, Page, count_comparison, BLOCK_ROWS};

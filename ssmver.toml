@@ -1,4 +1,4 @@
-version = "0.1.0"
+version = "0.1.1"
 
 [settings]
 mode = "branch"
@@ -14,9 +14,17 @@ constants = "curated"
 exclude = []
 
 [prefixes]
+build = "patch"
+chore = "patch"
+ci = "patch"
+doc = "patch"
 feature = "minor"
 fix = "patch"
+perf = "patch"
+refactor = "patch"
 release = "major"
+revert = "patch"
+test = "patch"
 
 [release]
 enabled = true

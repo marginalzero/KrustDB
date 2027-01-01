@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Improved analytical scans, grouped reductions, text filters and joins on ARM64 and x86-64. The default archive reader still uses a 512 MiB input cache.
+- The archive importer now records integer bounds and exact totals per partition. Existing archives remain readable. Reimport to populate the new statistics and rebuild optional scan indexes.
+- Added patch bumps for performance and maintenance commits in branch mode.
+
+### Fixed
+
+- The archive reader now counts distinct values from runtime equality codes on every execution. Only a complete, dense equality index built during import can supply a full-column count directly.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added
