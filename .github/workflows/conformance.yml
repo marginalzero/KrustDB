@@ -11,6 +11,23 @@ on:
   pull_request:
 
 jobs:
+  branch-version:
+    name: Check branch version
+    if: github.base_ref == 'master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the ssmver bump and workspace versions
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 .github/scripts/check-version.py "$BASE_SHA"
+
   workspace-checks:
     strategy:
       fail-fast: false
