@@ -1593,6 +1593,11 @@ fn partition_statistics_require_whole_coverage_and_count_split_work_only_once() 
     // to fail so a partial selection cannot accidentally use full totals.
     fs::remove_file(root.join("1/1")).unwrap();
     let mut db = Archive::open(root, 0).unwrap();
+    assert_eq!(db.query(tests[0]).unwrap(), expected[0]);
+    assert_eq!(db.query(tests[7]).unwrap(), expected[7]);
+    assert_eq!(db.query(tests[8]).unwrap(), expected[8]);
+    assert!(db.query("SELECT MAX(v + 1) FROM series").is_err());
+    assert!(db.query("SELECT MIN(v - 1) FROM series").is_err());
     assert_eq!(db.query(tests[2]).unwrap(), expected[2]);
     assert!(db.query(tests[3]).is_err());
 }

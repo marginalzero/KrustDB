@@ -1562,8 +1562,25 @@ fn count_only(store: &mut Archive, plan: &Plan, batches: &mut [Batch]) -> Result
 }
 
 pub(super) fn query(store: &mut Archive, plan: &mut Plan) -> Result<SqlResult> {
-    let mut batches = store.batches();
     if plan.take == 0 { return Ok(SqlResult { fields: plan.metadata.clone(), rows: Vec::new() }); }
+    // When every input comes from the manifest or complete partition
+    // statistics, the reducer needs one extent per partition and no
+    // page or equality-code slots. Keep its HAVING and overflow checks.
+    if plan.aggregate && plan.keys.is_empty() && plan.filters.is_empty()
+        && plan.fields.iter().all(|f| match f {
+            Field::Count | Field::Key(Scalar::Literal(_)) => true,
+            Field::Sum(Scalar::Number(..)) | Field::Avg(Scalar::Number(..)) => store.statistics.is_some(),
+            Field::Min(Scalar::Number(..)) | Field::Max(Scalar::Number(..)) => store.index.is_some() || store.statistics.is_some(),
+            _ => false,
+        })
+    {
+        let jobs: Vec<_> = store.rows.iter().enumerate().map(|(part, &len)| {
+            Work { part, rows: None, range: 0..len }
+        }).collect();
+        let rows = aggregate(store, plan, &[], &jobs)?;
+        return Ok(SqlResult { fields: plan.metadata.clone(), rows });
+    }
+    let mut batches = store.batches();
     if let Some(rows) = limited::text_groups(store, plan)? {
         return Ok(SqlResult { fields: plan.metadata.clone(), rows });
     }
